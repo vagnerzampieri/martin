@@ -7,6 +7,7 @@
     import { finalizeProgress } from "./finalizeProgress.js";
     import FinalizingProgress from "./FinalizingProgress.svelte";
     import VuMeter from "./VuMeter.svelte";
+    import GlobalDictationToggle from "./GlobalDictationToggle.svelte";
 
     let { onTranscribed } = $props();
 
@@ -210,6 +211,8 @@
     {#if error}
         <div class="error">{error}</div>
     {/if}
+
+    <GlobalDictationToggle />
 </div>
 
 <style>
