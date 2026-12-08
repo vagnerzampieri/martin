@@ -174,12 +174,31 @@ mod tests {
         clipboard: FakeClipboard,
     }
 
-    fn harness(
+    struct Setup {
         text: &'static str,
-        key_fail: Option<&str>,
+        key_fail: Option<&'static str>,
         fail_first_start: bool,
-        on_transcribe: impl Fn() + Send + 'static,
-    ) -> Harness {
+        on_transcribe: Box<dyn Fn() + Send>,
+    }
+
+    impl Default for Setup {
+        fn default() -> Self {
+            Self {
+                text: "olá mundo",
+                key_fail: None,
+                fail_first_start: false,
+                on_transcribe: Box::new(|| {}),
+            }
+        }
+    }
+
+    fn harness(setup: Setup) -> Harness {
+        let Setup {
+            text,
+            key_fail,
+            fail_first_start,
+            on_transcribe,
+        } = setup;
         let (tx, rx) = channel();
         let starts = Arc::new(AtomicUsize::new(0));
         let transcribes = Arc::new(AtomicUsize::new(0));
@@ -275,7 +294,7 @@ mod tests {
 
     #[test]
     fn press_hold_release_pastes_once() {
-        let mut h = harness("olá mundo", None, false, || {});
+        let mut h = harness(Setup::default());
         h.press_hold_release(1000);
         h.finish();
         assert_eq!(h.starts.load(Ordering::SeqCst), 1);
@@ -290,7 +309,7 @@ mod tests {
 
     #[test]
     fn short_tap_does_not_transcribe() {
-        let mut h = harness("olá mundo", None, false, || {});
+        let mut h = harness(Setup::default());
         h.press_hold_release(100);
         h.finish();
         assert_eq!(h.transcribes.load(Ordering::SeqCst), 0);
@@ -301,12 +320,15 @@ mod tests {
     fn events_during_transcription_are_ignored() {
         let late: Arc<Mutex<Option<Sender<HotkeyEvent>>>> = Arc::new(Mutex::new(None));
         let hook = late.clone();
-        let mut h = harness("olá mundo", None, false, move || {
-            // Taking the sender drops it, so the channel can close afterwards.
-            if let Some(tx) = hook.lock().unwrap().take() {
-                tx.send(HotkeyEvent::Pressed).unwrap();
-                tx.send(HotkeyEvent::Released).unwrap();
-            }
+        let mut h = harness(Setup {
+            on_transcribe: Box::new(move || {
+                // Taking the sender drops it, so the channel can close afterwards.
+                if let Some(tx) = hook.lock().unwrap().take() {
+                    tx.send(HotkeyEvent::Pressed).unwrap();
+                    tx.send(HotkeyEvent::Released).unwrap();
+                }
+            }),
+            ..Default::default()
         });
         *late.lock().unwrap() = h.tx.clone();
         h.press_hold_release(1000);
@@ -317,7 +339,10 @@ mod tests {
 
     #[test]
     fn empty_transcription_is_not_delivered() {
-        let mut h = harness("  ", None, false, || {});
+        let mut h = harness(Setup {
+            text: "  ",
+            ..Default::default()
+        });
         h.press_hold_release(1000);
         h.finish();
         assert_eq!(h.transcribes.load(Ordering::SeqCst), 1);
@@ -326,7 +351,10 @@ mod tests {
 
     #[test]
     fn copied_only_triggers_notification() {
-        let mut h = harness("olá mundo", Some("denied"), false, || {});
+        let mut h = harness(Setup {
+            key_fail: Some("denied"),
+            ..Default::default()
+        });
         h.press_hold_release(1000);
         h.finish();
         assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
@@ -334,7 +362,10 @@ mod tests {
 
     #[test]
     fn recorder_start_error_emits_error_and_recovers() {
-        let mut h = harness("olá mundo", None, true, || {});
+        let mut h = harness(Setup {
+            fail_first_start: true,
+            ..Default::default()
+        });
         h.send(HotkeyEvent::Pressed);
         h.send(HotkeyEvent::Released);
         h.wait_for_states(2);
@@ -346,7 +377,10 @@ mod tests {
 
     #[test]
     fn start_error_is_not_retried_while_key_held() {
-        let mut h = harness("olá mundo", None, true, || {});
+        let mut h = harness(Setup {
+            fail_first_start: true,
+            ..Default::default()
+        });
         h.send(HotkeyEvent::Pressed);
         for _ in 0..20 {
             h.send(HotkeyEvent::Pressed);
