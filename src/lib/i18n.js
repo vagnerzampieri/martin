@@ -70,6 +70,11 @@ const translations = {
     termAlreadyExists: "Esse termo já está no glossário",
     close: "Fechar",
     terms: "termos",
+    "globalDictation.label": "Ditado global (Ctrl+Alt+Espaço)",
+    "globalDictation.stateIdle": "Parado",
+    "globalDictation.stateRecording": "Gravando",
+    "globalDictation.stateTranscribing": "Transcrevendo",
+    "globalDictation.stateError": "Erro",
   },
   en: {
     record: "Record",
@@ -141,6 +146,11 @@ const translations = {
     termAlreadyExists: "That term is already in the glossary",
     close: "Close",
     terms: "terms",
+    "globalDictation.label": "Global dictation (Ctrl+Alt+Space)",
+    "globalDictation.stateIdle": "Idle",
+    "globalDictation.stateRecording": "Recording",
+    "globalDictation.stateTranscribing": "Transcribing",
+    "globalDictation.stateError": "Error",
   },
 };
 
