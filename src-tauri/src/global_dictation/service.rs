@@ -187,7 +187,7 @@ fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
 
@@ -197,6 +197,9 @@ mod tests {
     struct FakeRecorder {
         starts: Arc<AtomicUsize>,
         fail_first: bool,
+        samples: Vec<f32>,
+        /// Like the real mic: open from a successful start until stop or drop.
+        open: Arc<AtomicBool>,
     }
 
     impl Recorder for FakeRecorder {
@@ -205,11 +208,19 @@ mod tests {
             if self.fail_first && n == 0 {
                 return Err("no mic".to_string());
             }
+            self.open.store(true, Ordering::SeqCst);
             Ok(())
         }
 
         fn stop(&mut self) -> Vec<f32> {
-            vec![0.5; 16000]
+            self.open.store(false, Ordering::SeqCst);
+            self.samples.clone()
+        }
+    }
+
+    impl Drop for FakeRecorder {
+        fn drop(&mut self) {
+            self.open.store(false, Ordering::SeqCst);
         }
     }
 
@@ -230,6 +241,7 @@ mod tests {
         states: Arc<Mutex<Vec<&'static str>>>,
         clock: Arc<AtomicU64>,
         clipboard: FakeClipboard,
+        mic_open: Arc<AtomicBool>,
     }
 
     struct Setup {
@@ -239,6 +251,8 @@ mod tests {
         waited: bool,
         on_transcribe: Box<dyn Fn() + Send>,
         on_wait: Box<dyn Fn() + Send>,
+        samples: Vec<f32>,
+        transcribe_error: Option<&'static str>,
     }
 
     impl Default for Setup {
@@ -250,6 +264,8 @@ mod tests {
                 waited: false,
                 on_transcribe: Box::new(|| {}),
                 on_wait: Box::new(|| {}),
+                samples: vec![0.5; 16000],
+                transcribe_error: None,
             }
         }
     }
@@ -262,6 +278,8 @@ mod tests {
             waited,
             on_transcribe,
             on_wait,
+            samples,
+            transcribe_error,
         } = setup;
         let (tx, rx) = channel();
         let starts = Arc::new(AtomicUsize::new(0));
@@ -271,16 +289,22 @@ mod tests {
         let clock = Arc::new(AtomicU64::new(0));
         let clipboard = FakeClipboard::default();
         let key_sends = Arc::new(AtomicUsize::new(0));
+        let mic_open = Arc::new(AtomicBool::new(false));
         let deps = Deps {
             recorder: Box::new(FakeRecorder {
                 starts: starts.clone(),
                 fail_first: fail_first_start,
+                samples,
+                open: mic_open.clone(),
             }),
             transcribe: {
                 let n = transcribes.clone();
                 Box::new(move |_| {
                     n.fetch_add(1, Ordering::SeqCst);
                     on_transcribe();
+                    if let Some(message) = transcribe_error {
+                        return Err(message.to_string());
+                    }
                     Ok(DictatedText {
                         text: text.to_string(),
                         waited,
@@ -319,6 +343,7 @@ mod tests {
             states,
             clock,
             clipboard,
+            mic_open,
         }
     }
 
@@ -372,6 +397,98 @@ mod tests {
             *h.states.lock().unwrap(),
             ["recording", "transcribing", "idle"]
         );
+    }
+
+    /// Runs one press/hold/release (or a hold past the cap) and returns
+    /// whether the mic was open once the service settled, before the
+    /// channel closes and the recorder is dropped.
+    fn mic_open_after(setup: Setup, hold_ms: Option<u64>, settled_states: usize) -> bool {
+        let mut h = harness(setup);
+        match hold_ms {
+            Some(ms) => h.press_hold_release(ms),
+            None => {
+                h.send(HotkeyEvent::Pressed);
+                h.wait_for_states(1);
+                h.clock.fetch_add(MAX_HOLD_MS, Ordering::SeqCst);
+            }
+        }
+        h.wait_for_states(settled_states);
+        let open = h.mic_open.load(Ordering::SeqCst);
+        h.finish();
+        open
+    }
+
+    #[test]
+    fn mic_is_closed_after_every_capture_outcome() {
+        let silent = Setup {
+            samples: vec![0.0; 16000],
+            ..Default::default()
+        };
+        let failing = Setup {
+            transcribe_error: Some("boom"),
+            ..Default::default()
+        };
+        let no_mic = Setup {
+            fail_first_start: true,
+            ..Default::default()
+        };
+        let outcomes = [
+            ("pasted", Setup::default(), Some(1000), 3),
+            ("short tap", Setup::default(), Some(100), 2),
+            ("silent", silent, Some(1000), 2),
+            ("transcription error", failing, Some(1000), 4),
+            ("hold cap", Setup::default(), None, 3),
+            ("start failure", no_mic, Some(1000), 2),
+        ];
+        for (name, setup, hold_ms, settled) in outcomes {
+            assert!(
+                !mic_open_after(setup, hold_ms, settled),
+                "mic left open: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mic_is_released_when_the_hotkey_channel_closes_mid_recording() {
+        let mut h = harness(Setup::default());
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(1);
+        assert!(h.mic_open.load(Ordering::SeqCst));
+        h.finish();
+        assert!(!h.mic_open.load(Ordering::SeqCst));
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 0);
+        assert!(h.clipboard.writes().is_empty());
+    }
+
+    #[test]
+    fn silent_capture_is_not_transcribed() {
+        let mut h = harness(Setup {
+            samples: vec![0.0; 16000],
+            ..Default::default()
+        });
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 0);
+        assert_eq!(*h.states.lock().unwrap(), ["recording", "idle"]);
+        assert!(h.clipboard.writes().is_empty());
+    }
+
+    #[test]
+    fn transcription_error_emits_error_then_idle_and_touches_nothing() {
+        let mut h = harness(Setup {
+            transcribe_error: Some("boom"),
+            ..Default::default()
+        });
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(
+            *h.states.lock().unwrap(),
+            ["recording", "transcribing", "error", "idle"]
+        );
+        assert!(h.clipboard.writes().is_empty());
+        assert_eq!(h.clipboard.primary(), None);
+        assert_eq!(h.key_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 0);
     }
 
     #[test]
