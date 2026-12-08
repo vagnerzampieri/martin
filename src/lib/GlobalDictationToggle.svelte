@@ -10,8 +10,8 @@
     /** @type {"idle" | "recording" | "transcribing" | "error"} */
     let phase = $state("idle");
     let message = $state("");
-    /** @type {(() => void) | null} */
-    let unlisten = null;
+    /** @type {(() => void)[]} */
+    let unlisteners = [];
     let destroyed = false;
 
     /** @param {{ enabled: boolean, error: string | null }} status */
@@ -20,17 +20,31 @@
         error = status.error ?? "";
     }
 
+    /** @param {Promise<() => void>} listening */
+    async function keep(listening) {
+        const un = await listening;
+        if (destroyed) un();
+        else unlisteners.push(un);
+    }
+
     onMount(async () => {
         try {
-            const un = await listen("global-dictation://state", (event) => {
-                phase = event.payload.state;
-                message = event.payload.message ?? "";
-            });
-            if (destroyed) un();
-            else unlisten = un;
+            await keep(
+                listen("global-dictation://state", (event) => {
+                    phase = event.payload.state;
+                    message = event.payload.message ?? "";
+                }),
+            );
+            // Startup restore and other toggles change the status behind our back.
+            await keep(
+                listen("global-dictation://status", (event) =>
+                    applyStatus(event.payload),
+                ),
+            );
         } catch (e) {
             error = String(e);
         }
+        // Read after listening, so a change in between is not missed.
         try {
             applyStatus(await invoke("get_global_dictation_status"));
         } catch (e) {
@@ -40,7 +54,7 @@
 
     onDestroy(() => {
         destroyed = true;
-        unlisten?.();
+        unlisteners.forEach((un) => un());
     });
 
     /** @param {Event & { currentTarget: HTMLInputElement }} e */

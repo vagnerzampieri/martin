@@ -12,6 +12,9 @@ pub mod service;
 pub mod shared_transcriber;
 
 pub const STATE_EVENT: &str = "global-dictation://state";
+/// Carries a `GlobalDictationStatus` after every enable, disable and
+/// startup restore attempt, so the toggle follows changes it did not make.
+pub const STATUS_EVENT: &str = "global-dictation://status";
 
 #[derive(Clone, Serialize)]
 pub struct StatePayload {

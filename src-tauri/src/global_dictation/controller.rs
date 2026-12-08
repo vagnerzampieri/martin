@@ -10,7 +10,7 @@ use super::clipboard::{ArboardClipboard, PasteKey};
 use super::hotkey::{self, HotkeyBackend, HotkeyEvent, PLUGIN_SHORTCUT};
 use super::paste_key::{self, EnigoPasteKey, PasteBackend};
 use super::service::{self, Deps, MicRecorder, Transcribe};
-use super::{StatePayload, STATE_EVENT};
+use super::{StatePayload, STATE_EVENT, STATUS_EVENT};
 use crate::db::store::Store;
 use crate::AppState;
 
@@ -151,8 +151,21 @@ pub fn restore_wanted(app: &AppHandle) -> bool {
     enabled == Ok(Some("true".to_string())) && !state.global_dictation.is_running()
 }
 
+/// Emitted under the toggle lock, so events arrive in toggle order.
+fn emit_status(app: &AppHandle) {
+    if let Err(e) = app.emit(STATUS_EVENT, status(app)) {
+        eprintln!("[martin] global dictation: status emit failed: {e}");
+    }
+}
+
 pub async fn disable(app: &AppHandle, language: &str) -> Result<GlobalDictationStatus, String> {
     let _toggle = TOGGLE_LOCK.lock().await;
+    let result = disable_locked(app, language);
+    emit_status(app);
+    result
+}
+
+fn disable_locked(app: &AppHandle, language: &str) -> Result<GlobalDictationStatus, String> {
     let state = app.state::<AppState>();
     state.global_dictation.stop();
     state.global_dictation.set_last_error(None);
@@ -171,6 +184,17 @@ pub async fn enable(
     trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
     let _toggle = TOGGLE_LOCK.lock().await;
+    let result = enable_locked(app, language, transcribe, trigger).await;
+    emit_status(app);
+    result
+}
+
+async fn enable_locked(
+    app: &AppHandle,
+    language: &str,
+    transcribe: Transcribe,
+    trigger: Trigger,
+) -> Result<GlobalDictationStatus, String> {
     if trigger == Trigger::Startup && !restore_wanted(app) {
         return Ok(status(app));
     }
