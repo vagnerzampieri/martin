@@ -1,4 +1,7 @@
 pub const RESTORE_DELAY_MS: u64 = 500;
+/// How much dictated text a clipboard failure message carries, so the user
+/// can still copy it from the notification.
+pub const LOST_TEXT_MAX_CHARS: usize = 500;
 
 pub trait Clipboard {
     fn read_text(&mut self) -> Option<String>;
@@ -24,7 +27,9 @@ pub fn deliver(
     wait: &dyn Fn(u64),
 ) -> Result<Delivery, String> {
     let previous = clipboard.read_text();
-    clipboard.write_text(text)?;
+    clipboard
+        .write_text(text)
+        .map_err(|e| lost_text_message(&e, text))?;
 
     let Some(key) = key else {
         return Ok(copied_only("no paste key backend"));
@@ -39,6 +44,15 @@ pub fn deliver(
         eprintln!("[martin] clipboard restore failed: {e}");
     }
     Ok(Delivery::Pasted)
+}
+
+/// Text that never reached the clipboard would otherwise be gone.
+fn lost_text_message(error: &str, text: &str) -> String {
+    let mut kept: String = text.chars().take(LOST_TEXT_MAX_CHARS).collect();
+    if kept.len() < text.len() {
+        kept.push('…');
+    }
+    format!("Clipboard write failed ({error}). Dictated text: {kept}")
 }
 
 fn copied_only(reason: &str) -> Delivery {
@@ -268,6 +282,31 @@ mod tests {
             &no_wait,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn clipboard_write_error_carries_the_dictated_text() {
+        let mut clipboard = FakeClipboard {
+            fail_write: true,
+            ..Default::default()
+        };
+        let result = deliver("olá mundo", &mut clipboard, None, &no_wait);
+        let message = result.unwrap_err();
+        assert!(message.contains("write failed"), "{message}");
+        assert!(message.contains("olá mundo"), "{message}");
+    }
+
+    #[test]
+    fn clipboard_write_error_truncates_long_text() {
+        let mut clipboard = FakeClipboard {
+            fail_write: true,
+            ..Default::default()
+        };
+        let long = "é".repeat(LOST_TEXT_MAX_CHARS + 100);
+        let message = deliver(&long, &mut clipboard, None, &no_wait).unwrap_err();
+        let kept = message.chars().filter(|c| *c == 'é').count();
+        assert_eq!(kept, LOST_TEXT_MAX_CHARS);
+        assert!(message.ends_with('…'), "{message}");
     }
 
     #[test]
