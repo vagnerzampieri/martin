@@ -164,6 +164,8 @@ impl Store {
             .map_err(|e| format!("Failed to commit transcription: {}", e))
     }
 
+    // Read by the export (#2) and speaker (#3) features; tests use it today.
+    #[allow(dead_code)]
     pub fn list_segments(&self, transcription_id: i64) -> Result<Vec<Segment>, String> {
         let mut stmt = self
             .conn

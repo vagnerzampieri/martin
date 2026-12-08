@@ -60,9 +60,28 @@ pub enum FinalizeOutcome {
     Complete {
         final_text: String,
         duration_secs: f64,
+        segments: Vec<Segment>,
     },
     Cancelled,
     Error(String),
+}
+
+/// Keeps a whisper segment with the same cleanup the final text gets,
+/// dropping segments that are left empty (silence, suppressed noise).
+fn push_segment(segments: &mut Vec<Segment>, mut seg: Segment) {
+    seg.text = crate::postprocess::normalize(seg.text.trim());
+    if !seg.text.is_empty() {
+        segments.push(seg);
+    }
+}
+
+/// Only whole-file jobs have timestamps relative to the recording. A
+/// dictation finalize transcribes just the tail, so its times would lie.
+fn segments_to_store<'a>(kind: &JobKind, segments: &'a [Segment]) -> &'a [Segment] {
+    match kind {
+        JobKind::PendingFile { .. } => segments,
+        JobKind::Dictation => &[],
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -131,6 +150,7 @@ pub fn run_finalize_dictation(
             FinalizeOutcome::Complete {
                 final_text: committed_prefix,
                 duration_secs,
+                segments: Vec::new(),
             }
         };
     }
@@ -145,6 +165,8 @@ pub fn run_finalize_dictation(
 
     let accumulated = Arc::new(Mutex::new(committed_prefix.clone()));
     let acc_for_callback = accumulated.clone();
+    let segments = Arc::new(Mutex::new(Vec::new()));
+    let segments_for_callback = segments.clone();
     let store_for_callback = store.clone();
     let app_for_callback = app_handle.clone();
     let last_persist = Arc::new(Mutex::new(Instant::now()));
@@ -189,6 +211,9 @@ pub fn run_finalize_dictation(
             }
             Err(_) => return,
         };
+        if let Ok(mut segs) = segments_for_callback.lock() {
+            push_segment(&mut segs, seg);
+        }
 
         // Debounced persistence: write at most once per PERSIST_DEBOUNCE_MS.
         // The final authoritative write happens in finish_job's Complete arm.
@@ -242,6 +267,7 @@ pub fn run_finalize_dictation(
             FinalizeOutcome::Complete {
                 final_text,
                 duration_secs,
+                segments: take_segments(&segments),
             }
         }
         Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
@@ -272,10 +298,18 @@ pub fn run_finalize_dictation(
                 FinalizeOutcome::Complete {
                     final_text,
                     duration_secs,
+                    segments: take_segments(&segments),
                 }
             }
         }
     }
+}
+
+fn take_segments(segments: &Mutex<Vec<Segment>>) -> Vec<Segment> {
+    segments
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default()
 }
 
 /// Loads the WAV at `wav_path` then runs the same finalize loop as the
@@ -334,10 +368,13 @@ pub fn finish_job(
         FinalizeOutcome::Complete {
             final_text,
             duration_secs,
+            segments,
         } => {
             if let Ok(s) = store.lock() {
-                let _ = s.update_text(id, &final_text, duration_secs);
-                let _ = s.mark_complete(id);
+                let to_store = segments_to_store(&job.kind, &segments);
+                if let Err(e) = s.complete_with_segments(id, &final_text, duration_secs, to_store) {
+                    eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
+                }
 
                 if let JobKind::PendingFile {
                     wav_path,
@@ -417,5 +454,52 @@ mod tests {
             }
             _ => panic!("wrong kind"),
         }
+    }
+
+    fn seg(text: &str) -> Segment {
+        Segment {
+            start_ms: 0,
+            end_ms: 900,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn push_segment_normalizes_text() {
+        let mut segments = Vec::new();
+
+        push_segment(&mut segments, seg("  olá , mundo"));
+
+        assert_eq!(
+            segments,
+            vec![seg(&crate::postprocess::normalize("olá , mundo"))]
+        );
+    }
+
+    #[test]
+    fn push_segment_drops_text_that_normalizes_to_empty() {
+        let mut segments = Vec::new();
+
+        push_segment(&mut segments, seg("   "));
+
+        assert!(segments.is_empty());
+    }
+
+    #[test]
+    fn pending_file_jobs_store_their_segments() {
+        let kind = JobKind::PendingFile {
+            wav_path: PathBuf::from("/tmp/foo.wav"),
+            pending_id: 1,
+        };
+        let segments = [seg("Olá")];
+
+        assert_eq!(segments_to_store(&kind, &segments), &segments);
+    }
+
+    #[test]
+    fn dictation_jobs_store_no_segments() {
+        let segments = [seg("Olá")];
+
+        assert!(segments_to_store(&JobKind::Dictation, &segments).is_empty());
     }
 }

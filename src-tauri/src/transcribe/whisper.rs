@@ -1,6 +1,8 @@
-use crate::transcribe::segment::Segment;
 use std::path::Path;
+
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+use crate::transcribe::segment::Segment;
 
 pub struct Transcriber {
     ctx: WhisperContext,
