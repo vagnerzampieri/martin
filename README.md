@@ -120,9 +120,9 @@ Your original file is never modified — martin decodes a private copy and remov
 
 Turn on **Global dictation** / **Ditado global** at the bottom of the Dictation tab. Then, in any app, hold **Ctrl+Alt+Space**, speak, and release: the text is transcribed locally and pasted where the cursor is. Taps shorter than 300 ms and silence paste nothing.
 
-On GNOME and KDE (Wayland), the desktop asks once to bind the shortcut and once to **Allow remote interaction**, which martin needs to send the paste key. martin stores a restore token, so later launches do not ask again.
+Verified on GNOME 49 (Wayland): the desktop asks once to bind the shortcut and once to **Allow remote interaction**, which martin needs to send the paste key. martin stores a restore token, so later launches do not ask again. KDE, X11 and other desktops are expected to work through the same mechanisms but are not tested yet.
 
-If another app already uses the shortcut, change it in the desktop's keyboard shortcut settings. The default is Ctrl+Alt+Space because Ctrl+Alt+D is taken by show-desktop on Ubuntu.
+The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ctrl+Alt+D because Ubuntu GNOME binds that to show-desktop.
 
 If pasting is not possible, the text is copied to the clipboard and a notification says so.
 
