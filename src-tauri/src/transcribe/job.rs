@@ -50,6 +50,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::db::store::Store;
+use crate::transcribe::segment::Segment;
 use crate::transcribe::whisper::Transcriber;
 
 /// Final outcome of a finalize run. Used by the orchestrator to decide
@@ -160,8 +161,8 @@ pub fn run_finalize_dictation(
         }
     };
 
-    let on_segment = move |seg: &str| {
-        let trimmed = seg.trim();
+    let on_segment = move |seg: Segment| {
+        let trimmed = seg.text.trim();
         if trimmed.is_empty() {
             return;
         }
