@@ -34,7 +34,10 @@ pub fn deliver(
     }
 
     wait(RESTORE_DELAY_MS);
-    restore_if_untouched(clipboard, previous, text)?;
+    if let Err(e) = restore_if_untouched(clipboard, previous, text) {
+        // The text is already pasted; a failed restore must not turn that into an error.
+        eprintln!("[martin] clipboard restore failed: {e}");
+    }
     Ok(Delivery::Pasted)
 }
 
@@ -81,11 +84,15 @@ impl Clipboard for ArboardClipboard {
         #[cfg(target_os = "linux")]
         {
             use arboard::{LinuxClipboardKind, SetExtLinux};
-            self.inner
+            // Best-effort: CLIPBOARD already holds the text, so paste can proceed.
+            if let Err(e) = self
+                .inner
                 .set()
                 .clipboard(LinuxClipboardKind::Primary)
                 .text(text)
-                .map_err(|e| e.to_string())?;
+            {
+                eprintln!("[martin] primary selection write failed: {e}");
+            }
         }
         Ok(())
     }
@@ -104,6 +111,8 @@ pub mod fakes {
         pub content: Arc<Mutex<Option<String>>>,
         pub writes: Arc<Mutex<Vec<String>>>,
         pub fail_write: bool,
+        /// Writes after this many successful ones fail.
+        pub fail_write_after: Option<usize>,
     }
 
     impl FakeClipboard {
@@ -128,7 +137,8 @@ pub mod fakes {
         }
 
         fn write_text(&mut self, text: &str) -> Result<(), String> {
-            if self.fail_write {
+            let done = self.writes.lock().unwrap().len();
+            if self.fail_write || self.fail_write_after.is_some_and(|n| done >= n) {
                 return Err("write failed".to_string());
             }
             self.writes.lock().unwrap().push(text.to_string());
@@ -253,5 +263,21 @@ mod tests {
             &no_wait,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn restore_failure_still_reports_pasted() {
+        let mut clipboard = FakeClipboard {
+            fail_write_after: Some(1),
+            ..FakeClipboard::with_content("old")
+        };
+        let result = deliver(
+            "dictated",
+            &mut clipboard,
+            Some(&FakeKey::default()),
+            &no_wait,
+        );
+        assert_eq!(result, Ok(Delivery::Pasted));
+        assert_eq!(clipboard.content(), Some("dictated".to_string()));
     }
 }
