@@ -57,7 +57,8 @@ pub struct Deps {
 }
 
 /// Runs until the hotkey channel closes. Transcription happens on this
-/// thread, so events queued meanwhile are drained and dropped.
+/// thread, so events queued meanwhile are drained and dropped before the
+/// text is delivered.
 pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
     let mut ptt = PushToTalk::new();
     let mut pressed_at = 0;
@@ -122,8 +123,17 @@ fn next_event(
 
 fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) {
     let held_ms = (deps.now_ms)().saturating_sub(pressed_at);
-    stop_and_transcribe(deps, held_ms);
+    let transcribed = stop_and_transcribe(deps, held_ms);
+    // Drained before delivering: events queued during transcription are
+    // stale, but a press after the text appears (while the clipboard
+    // restore waits) is the next dictation and must not be lost.
     while rx.try_recv().is_ok() {}
+    match transcribed {
+        Some(Ok(dictated)) => deliver_text(deps, &dictated),
+        Some(Err(message)) => emit_state(deps, "error", Some(message)),
+        None => {}
+    }
+    emit_state(deps, "idle", None);
 }
 
 fn emit_state(deps: &Deps, state: &'static str, message: Option<String>) {
@@ -144,18 +154,14 @@ fn start_capture(deps: &mut Deps) -> bool {
     }
 }
 
-fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) {
+/// `None` when the capture is too short or silent to be worth transcribing.
+fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedText, String>> {
     let samples = deps.recorder.stop();
     if !should_transcribe(held_ms, &samples) {
-        emit_state(deps, "idle", None);
-        return;
+        return None;
     }
     emit_state(deps, "transcribing", None);
-    match (deps.transcribe)(&samples) {
-        Ok(dictated) => deliver_text(deps, &dictated),
-        Err(message) => emit_state(deps, "error", Some(message)),
-    }
-    emit_state(deps, "idle", None);
+    Some((deps.transcribe)(&samples))
 }
 
 const WAITED_REASON: &str =
@@ -232,6 +238,7 @@ mod tests {
         fail_first_start: bool,
         waited: bool,
         on_transcribe: Box<dyn Fn() + Send>,
+        on_wait: Box<dyn Fn() + Send>,
     }
 
     impl Default for Setup {
@@ -242,6 +249,7 @@ mod tests {
                 fail_first_start: false,
                 waited: false,
                 on_transcribe: Box::new(|| {}),
+                on_wait: Box::new(|| {}),
             }
         }
     }
@@ -253,6 +261,7 @@ mod tests {
             fail_first_start,
             waited,
             on_transcribe,
+            on_wait,
         } = setup;
         let (tx, rx) = channel();
         let starts = Arc::new(AtomicUsize::new(0));
@@ -297,7 +306,7 @@ mod tests {
                 let c = clock.clone();
                 Box::new(move || c.load(Ordering::SeqCst))
             },
-            wait: Box::new(|_| {}),
+            wait: Box::new(move |_| on_wait()),
         };
         let service = Some(std::thread::spawn(move || run(rx, deps)));
         Harness {
@@ -393,6 +402,28 @@ mod tests {
         h.finish();
         assert_eq!(h.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.clipboard.writes().len(), 1);
+    }
+
+    #[test]
+    fn a_press_while_the_clipboard_is_restored_starts_the_next_dictation() {
+        let late: Arc<Mutex<Option<Sender<HotkeyEvent>>>> = Arc::new(Mutex::new(None));
+        let hook = late.clone();
+        let mut h = harness(Setup {
+            on_wait: Box::new(move || {
+                if let Some(tx) = hook.lock().unwrap().take() {
+                    tx.send(HotkeyEvent::Pressed).unwrap();
+                }
+            }),
+            ..Default::default()
+        });
+        *late.lock().unwrap() = h.tx.clone();
+        h.press_hold_release(1000);
+        h.wait_for_states(4);
+        h.clock.fetch_add(1000, Ordering::SeqCst);
+        h.send(HotkeyEvent::Released);
+        h.finish();
+        assert_eq!(h.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 2);
     }
 
     #[test]
