@@ -43,6 +43,22 @@ pub fn stop_plugin(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The portal ties the app ID to the D-Bus connection and ashpd shares one
+/// connection per process, so a second Register fails with "Connection
+/// already associated with an application ID". A failure leaves `registered`
+/// empty, so the next enable tries again.
+#[cfg(any(target_os = "linux", test))]
+async fn register_host_app_once<F, Fut>(
+    registered: &tokio::sync::OnceCell<()>,
+    register: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    registered.get_or_try_init(register).await.copied()
+}
+
 #[cfg(target_os = "linux")]
 pub use portal::{start_portal, PortalHotkey};
 
@@ -56,10 +72,12 @@ mod portal {
     use futures_util::{stream, StreamExt};
     use tauri::async_runtime::JoinHandle;
 
-    use super::{HotkeyEvent, PORTAL_SHORTCUT_ID, PORTAL_TRIGGER};
+    use super::{register_host_app_once, HotkeyEvent, PORTAL_SHORTCUT_ID, PORTAL_TRIGGER};
     use crate::global_dictation::desktop_entry;
 
     const APP_ID: &str = "com.nuuvem.martin";
+
+    static HOST_APP_REGISTERED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
     pub struct PortalHotkey {
         session: Option<Session<GlobalShortcuts>>,
@@ -91,12 +109,16 @@ mod portal {
         Ok(())
     }
 
-    pub async fn start_portal(tx: Sender<HotkeyEvent>) -> Result<PortalHotkey, String> {
-        install_desktop_entry()?;
+    async fn register_host_app() -> Result<(), String> {
         let app_id = APP_ID.try_into().map_err(|e| format!("{e}"))?;
         ashpd::register_host_app(app_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn start_portal(tx: Sender<HotkeyEvent>) -> Result<PortalHotkey, String> {
+        install_desktop_entry()?;
+        register_host_app_once(&HOST_APP_REGISTERED, register_host_app).await?;
 
         let shortcuts = GlobalShortcuts::new().await.map_err(|e| e.to_string())?;
         let session = shortcuts
@@ -173,5 +195,47 @@ mod tests {
             choose_hotkey_backend("windows", Some("x")),
             HotkeyBackend::Plugin
         );
+    }
+
+    fn counting_register(
+        calls: &std::cell::Cell<u32>,
+        outcome: Result<(), String>,
+    ) -> impl std::future::Future<Output = Result<(), String>> + '_ {
+        calls.set(calls.get() + 1);
+        std::future::ready(outcome)
+    }
+
+    #[test]
+    fn host_app_is_registered_once_per_process() {
+        let registered = tokio::sync::OnceCell::new();
+        let calls = std::cell::Cell::new(0);
+        tauri::async_runtime::block_on(async {
+            for _ in 0..3 {
+                let result =
+                    register_host_app_once(&registered, || counting_register(&calls, Ok(()))).await;
+                assert_eq!(result, Ok(()));
+            }
+        });
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_host_app_registration_is_retried() {
+        let registered = tokio::sync::OnceCell::new();
+        let calls = std::cell::Cell::new(0);
+        tauri::async_runtime::block_on(async {
+            let failed = register_host_app_once(&registered, || {
+                counting_register(&calls, Err("portal not up".to_string()))
+            })
+            .await;
+            assert_eq!(failed, Err("portal not up".to_string()));
+            let retried =
+                register_host_app_once(&registered, || counting_register(&calls, Ok(()))).await;
+            assert_eq!(retried, Ok(()));
+            let after =
+                register_host_app_once(&registered, || counting_register(&calls, Ok(()))).await;
+            assert_eq!(after, Ok(()));
+        });
+        assert_eq!(calls.get(), 2);
     }
 }
