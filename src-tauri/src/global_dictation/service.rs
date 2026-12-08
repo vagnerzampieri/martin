@@ -31,7 +31,14 @@ impl Recorder for MicRecorder {
     }
 }
 
-pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<String, String> + Send>;
+pub struct DictatedText {
+    pub text: String,
+    /// The transcriber was busy at release. The focused window may have
+    /// changed meanwhile, so the text is only copied, never pasted.
+    pub waited: bool,
+}
+
+pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<DictatedText, String> + Send>;
 
 pub struct Deps {
     pub recorder: Box<dyn Recorder + Send>,
@@ -109,19 +116,28 @@ fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) {
     }
     emit_state(deps, "transcribing", None);
     match (deps.transcribe)(&samples) {
-        Ok(text) => deliver_text(deps, text.trim()),
+        Ok(dictated) => deliver_text(deps, &dictated),
         Err(message) => emit_state(deps, "error", Some(message)),
     }
     emit_state(deps, "idle", None);
 }
 
-fn deliver_text(deps: &mut Deps, text: &str) {
+const WAITED_REASON: &str =
+    "waited for the transcriber, not pasting into a window that may have changed";
+
+fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
+    let text = dictated.text.trim();
     if text.is_empty() {
         return;
     }
-    let key = deps.paste_key.as_deref().map(|k| k as &dyn PasteKey);
+    let key = if dictated.waited {
+        None
+    } else {
+        deps.paste_key.as_deref().map(|k| k as &dyn PasteKey)
+    };
     match deliver(text, &mut *deps.clipboard, key, &*deps.wait) {
         Ok(Delivery::Pasted) => {}
+        Ok(Delivery::CopiedOnly { .. }) if dictated.waited => (deps.notify)(WAITED_REASON),
         Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),
         Err(message) => emit_state(deps, "error", Some(message)),
     }
@@ -178,6 +194,7 @@ mod tests {
         text: &'static str,
         key_fail: Option<&'static str>,
         fail_first_start: bool,
+        waited: bool,
         on_transcribe: Box<dyn Fn() + Send>,
     }
 
@@ -187,6 +204,7 @@ mod tests {
                 text: "olá mundo",
                 key_fail: None,
                 fail_first_start: false,
+                waited: false,
                 on_transcribe: Box::new(|| {}),
             }
         }
@@ -197,6 +215,7 @@ mod tests {
             text,
             key_fail,
             fail_first_start,
+            waited,
             on_transcribe,
         } = setup;
         let (tx, rx) = channel();
@@ -217,7 +236,10 @@ mod tests {
                 Box::new(move |_| {
                     n.fetch_add(1, Ordering::SeqCst);
                     on_transcribe();
-                    Ok(text.to_string())
+                    Ok(DictatedText {
+                        text: text.to_string(),
+                        waited,
+                    })
                 })
             },
             clipboard: Box::new(clipboard.clone()),
@@ -357,6 +379,19 @@ mod tests {
         });
         h.press_hold_release(1000);
         h.finish();
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn waiting_for_the_transcriber_copies_without_pasting() {
+        let mut h = harness(Setup {
+            waited: true,
+            ..Default::default()
+        });
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.key_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
         assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
     }
 

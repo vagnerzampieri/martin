@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 
 use global_dictation::controller::{self, GlobalDictationState, GlobalDictationStatus, Trigger};
+use global_dictation::service::DictatedText;
 use global_dictation::shared_transcriber::{
     app_acquire, global_acquire, Acquire, AppClaim, GlobalClaim, HolderMarks,
 };
@@ -758,18 +759,33 @@ fn put_back_transcriber(state: &AppState, transcriber: Transcriber) {
     *slot = Some(transcriber);
 }
 
+struct GlobalTake {
+    claim: GlobalClaim,
+    transcriber: Transcriber,
+    /// The first claim attempt had to wait for another holder.
+    waited: bool,
+}
+
 /// The model loads outside the slot lock; the claim keeps others waiting.
-fn take_for_global(state: &AppState) -> Result<(GlobalClaim, Transcriber), String> {
+fn take_for_global(state: &AppState) -> Result<GlobalTake, String> {
+    let mut attempts = 0;
     let (claim, cached) = controller::poll_until(
         TRANSCRIBER_MAX_POLLS,
-        || try_claim_for_global(state),
+        || {
+            attempts += 1;
+            try_claim_for_global(state)
+        },
         || std::thread::sleep(TRANSCRIBER_POLL),
     )?;
     let transcriber = match cached {
         Some(transcriber) => transcriber,
         None => load_downloaded_model(&state.data_dir)?,
     };
-    Ok((claim, transcriber))
+    Ok(GlobalTake {
+        claim,
+        transcriber,
+        waited: attempts > 1,
+    })
 }
 
 /// For app paths: `Some((claim, slot content))` to proceed (`None` content
@@ -821,21 +837,26 @@ fn transcribe_for_global(
     app: &tauri::AppHandle,
     samples: &[f32],
     language: &str,
-) -> Result<String, String> {
+) -> Result<DictatedText, String> {
     use std::panic::AssertUnwindSafe;
 
     let state = app.state::<AppState>();
-    let (claim, transcriber) = take_for_global(&state)?;
+    let take = take_for_global(&state)?;
     let prompt = glossary_prompt(&state.store);
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        transcriber.transcribe_samples(samples, language, prompt.as_deref())
+        take.transcriber
+            .transcribe_samples(samples, language, prompt.as_deref())
     }));
-    put_back_transcriber(&state, transcriber);
-    drop(claim);
-    match result {
-        Ok(text) => text.map(|t| postprocess::normalize(&t)),
-        Err(_panic) => Err("Transcription worker panicked".to_string()),
-    }
+    put_back_transcriber(&state, take.transcriber);
+    drop(take.claim);
+    let text = match result {
+        Ok(text) => postprocess::normalize(&text?),
+        Err(_panic) => return Err("Transcription worker panicked".to_string()),
+    };
+    Ok(DictatedText {
+        text,
+        waited: take.waited,
+    })
 }
 
 /// Warms the model so the first push-to-talk is fast.
