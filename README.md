@@ -116,6 +116,16 @@ Your original file is never modified — martin decodes a private copy and remov
 3. Speak — text appears in real time as you talk
 4. Click **Stop Dictation** / **Parar Ditado** — the full text is saved to history
 
+### Global dictation
+
+Turn on **Global dictation** / **Ditado global** at the bottom of the Dictation tab. Then, in any app, hold **Ctrl+Alt+Space**, speak, and release: the text is transcribed locally and pasted where the cursor is. Taps shorter than 300 ms and silence paste nothing.
+
+On GNOME and KDE (Wayland), the desktop asks once to bind the shortcut and once to **Allow remote interaction**, which martin needs to send the paste key. martin stores a restore token, so later launches do not ask again.
+
+If another app already uses the shortcut, change it in the desktop's keyboard shortcut settings. The default is Ctrl+Alt+Space because Ctrl+Alt+D is taken by show-desktop on Ubuntu.
+
+If pasting is not possible, the text is copied to the clipboard and a notification says so.
+
 ### Voice commands (Portuguese)
 
 Speak these phrases mid-dictation to insert punctuation or formatting.
