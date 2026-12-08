@@ -2,13 +2,37 @@ use std::path::Path;
 
 pub const FILE_NAME: &str = "com.nuuvem.martin.desktop";
 
-pub fn contents(exe: &Path) -> String {
-    let exe = exe.display();
-    let exec = if exe.to_string().contains(' ') {
-        format!("\"{exe}\"")
+const EXEC_RESERVED: &str = " \t\n\"'\\><~|&;$*?#()`";
+
+/// Escapes one Exec argument per the Desktop Entry spec: quote when it has
+/// reserved characters, backslash-escape `"`, `` ` ``, `$` and `\` inside the
+/// quotes, double every backslash for the string-value layer, and `%` as `%%`.
+fn escape_exec_arg(arg: &str) -> String {
+    let quoted = arg.chars().any(|c| EXEC_RESERVED.contains(c));
+    let mut out = String::new();
+    for c in arg.chars() {
+        match c {
+            '%' => out.push_str("%%"),
+            '"' | '`' | '$' | '\\' if quoted => {
+                out.push_str("\\\\");
+                if c == '\\' {
+                    out.push_str("\\\\");
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    if quoted {
+        format!("\"{out}\"")
     } else {
-        exe.to_string()
-    };
+        out
+    }
+}
+
+pub fn contents(exe: &Path) -> String {
+    let exec = escape_exec_arg(&exe.to_string_lossy());
     format!("[Desktop Entry]\nType=Application\nName=Martin\nExec={exec}\nNoDisplay=true\n")
 }
 
@@ -35,6 +59,34 @@ mod tests {
         let text = contents(Path::new("/opt/martin/martin"));
         assert!(text.contains("Exec=/opt/martin/martin"));
         assert!(text.contains("NoDisplay=true"));
+    }
+
+    #[test]
+    fn exec_plain_path_is_unchanged() {
+        assert_eq!(escape_exec_arg("/opt/martin/martin"), "/opt/martin/martin");
+    }
+
+    #[test]
+    fn exec_path_with_space_is_quoted() {
+        assert_eq!(
+            escape_exec_arg("/opt/my app/martin"),
+            "\"/opt/my app/martin\""
+        );
+    }
+
+    #[test]
+    fn exec_percent_is_doubled() {
+        assert_eq!(escape_exec_arg("/opt/100%/martin"), "/opt/100%%/martin");
+    }
+
+    #[test]
+    fn exec_quote_and_dollar_are_escaped_for_both_layers() {
+        assert_eq!(escape_exec_arg("/a\"b$c"), "\"/a\\\\\"b\\\\$c\"");
+    }
+
+    #[test]
+    fn exec_backslash_is_quadrupled_inside_quotes() {
+        assert_eq!(escape_exec_arg("/a\\b"), "\"/a\\\\\\\\b\"");
     }
 
     #[test]
