@@ -53,9 +53,16 @@ impl MicCapture {
             source_rate,
         } = self;
         drop(stream);
-        let raw = samples.lock().map(|s| s.clone()).unwrap_or_default();
-        convert_to_mono_16k(&raw, channels, source_rate)
+        convert_to_mono_16k(&take_samples(&samples), channels, source_rate)
     }
+}
+
+/// A five-minute capture is ~115 MB at 48 kHz stereo; cloning would double it.
+fn take_samples(samples: &SharedSamples) -> Vec<f32> {
+    samples
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default()
 }
 
 fn build_stream(
@@ -96,6 +103,14 @@ fn i16_to_f32(data: &[i16]) -> impl Iterator<Item = f32> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_the_samples_moves_them_out_without_a_copy() {
+        let samples = SharedSamples::default();
+        append(&samples, [0.1, 0.2].into_iter());
+        assert_eq!(take_samples(&samples), vec![0.1, 0.2]);
+        assert!(samples.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn i16_samples_are_normalized_to_unit_range() {
