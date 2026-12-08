@@ -32,7 +32,7 @@ impl Recorder for MicRecorder {
 }
 
 pub struct Deps {
-    pub recorder: Box<dyn Recorder>,
+    pub recorder: Box<dyn Recorder + Send>,
     pub transcribe: Box<dyn Fn(&[f32]) -> Result<String, String> + Send>,
     pub clipboard: Box<dyn Clipboard + Send>,
     pub paste_key: Option<Box<dyn PasteKey + Send>>,
@@ -47,7 +47,13 @@ pub struct Deps {
 pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
     let mut ptt = PushToTalk::new();
     let mut pressed_at = 0;
+    let mut start_failed = false;
     while let Ok(event) = rx.recv() {
+        if start_failed {
+            // Auto-repeat keeps sending Pressed while the key is held; don't retry the mic.
+            start_failed = event != HotkeyEvent::Released;
+            continue;
+        }
         let action = match event {
             HotkeyEvent::Pressed => ptt.on_press(),
             HotkeyEvent::Released => ptt.on_release(),
@@ -55,7 +61,8 @@ pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
         match action {
             Action::StartCapture => {
                 pressed_at = (deps.now_ms)();
-                if !start_capture(&mut deps) {
+                start_failed = !start_capture(&mut deps);
+                if start_failed {
                     ptt.on_transcription_done();
                 }
             }
@@ -146,11 +153,12 @@ mod tests {
         }
     }
 
-    /// `Deps` is not `Send` in production (the mic stream must stay on the
-    /// service thread). In tests the recorder is a plain fake.
-    struct SendDeps(Deps);
-    // SAFETY: the only non-Send field is the boxed recorder, always a FakeRecorder here.
-    unsafe impl Send for SendDeps {}
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn deps_can_move_to_the_service_thread() {
+        assert_send::<Deps>();
+    }
 
     struct Harness {
         tx: Option<Sender<HotkeyEvent>>,
@@ -158,6 +166,7 @@ mod tests {
         starts: Arc<AtomicUsize>,
         transcribes: Arc<AtomicUsize>,
         notifies: Arc<AtomicUsize>,
+        key_sends: Arc<AtomicUsize>,
         states: Arc<Mutex<Vec<&'static str>>>,
         clock: Arc<AtomicU64>,
         clipboard: FakeClipboard,
@@ -176,6 +185,7 @@ mod tests {
         let states = Arc::new(Mutex::new(Vec::new()));
         let clock = Arc::new(AtomicU64::new(0));
         let clipboard = FakeClipboard::default();
+        let key_sends = Arc::new(AtomicUsize::new(0));
         let deps = Deps {
             recorder: Box::new(FakeRecorder {
                 starts: starts.clone(),
@@ -192,6 +202,7 @@ mod tests {
             clipboard: Box::new(clipboard.clone()),
             paste_key: Some(Box::new(FakeKey {
                 fail: key_fail.map(String::from),
+                sent: key_sends.clone(),
             })),
             emit: {
                 let s = states.clone();
@@ -209,17 +220,14 @@ mod tests {
             },
             wait: Box::new(|_| {}),
         };
-        let deps = SendDeps(deps);
-        let service = Some(std::thread::spawn(move || {
-            let deps = deps;
-            run(rx, deps.0)
-        }));
+        let service = Some(std::thread::spawn(move || run(rx, deps)));
         Harness {
             tx: Some(tx),
             service,
             starts,
             transcribes,
             notifies,
+            key_sends,
             states,
             clock,
             clipboard,
@@ -232,7 +240,13 @@ mod tests {
         }
 
         fn wait_for_states(&self, count: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while self.states.lock().unwrap().len() < count {
+                let states = self.states.lock().unwrap().clone();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {count} states, saw {states:?}"
+                );
                 std::thread::yield_now();
             }
         }
@@ -319,10 +333,28 @@ mod tests {
     fn recorder_start_error_emits_error_and_recovers() {
         let mut h = harness("olá mundo", None, true, || {});
         h.send(HotkeyEvent::Pressed);
+        h.send(HotkeyEvent::Released);
         h.wait_for_states(2);
         h.press_hold_release(1000);
         h.finish();
         assert_eq!(h.states.lock().unwrap()[..2], ["error", "idle"]);
         assert_eq!(h.clipboard.writes()[0], "olá mundo");
+    }
+
+    #[test]
+    fn start_error_is_not_retried_while_key_held() {
+        let mut h = harness("olá mundo", None, true, || {});
+        h.send(HotkeyEvent::Pressed);
+        for _ in 0..20 {
+            h.send(HotkeyEvent::Pressed);
+        }
+        h.send(HotkeyEvent::Released);
+        h.wait_for_states(2);
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.starts.load(Ordering::SeqCst), 2);
+        let states = h.states.lock().unwrap();
+        assert_eq!(states.iter().filter(|s| **s == "error").count(), 1);
+        assert_eq!(h.clipboard.writes().len(), 1);
     }
 }

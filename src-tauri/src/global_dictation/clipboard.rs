@@ -100,6 +100,7 @@ impl Clipboard for ArboardClipboard {
 
 #[cfg(test)]
 pub mod fakes {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::{Clipboard, PasteKey};
@@ -150,10 +151,13 @@ pub mod fakes {
     #[derive(Default)]
     pub struct FakeKey {
         pub fail: Option<String>,
+        /// Counts `send` calls, successful or not.
+        pub sent: Arc<AtomicUsize>,
     }
 
     impl PasteKey for FakeKey {
         fn send(&self) -> Result<(), String> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
             match &self.fail {
                 Some(reason) => Err(reason.clone()),
                 None => Ok(()),
@@ -212,6 +216,7 @@ mod tests {
         let mut clipboard = FakeClipboard::with_content("old");
         let key = FakeKey {
             fail: Some("portal denied".into()),
+            ..Default::default()
         };
         let result = deliver("dictated", &mut clipboard, Some(&key), &no_wait);
         assert_eq!(
