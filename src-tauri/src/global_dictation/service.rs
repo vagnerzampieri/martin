@@ -279,6 +279,7 @@ mod tests {
         assert_eq!(h.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.transcribes.load(Ordering::SeqCst), 1);
         assert_eq!(h.clipboard.writes()[0], "olá mundo");
+        assert_eq!(h.key_sends.load(Ordering::SeqCst), 1);
         assert_eq!(
             *h.states.lock().unwrap(),
             ["recording", "transcribing", "idle"]
