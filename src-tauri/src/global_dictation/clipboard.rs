@@ -3,9 +3,17 @@ pub const RESTORE_DELAY_MS: u64 = 500;
 /// can still copy it from the notification.
 pub const LOST_TEXT_MAX_CHARS: usize = 500;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    Clipboard,
+    /// Linux only: Shift+Insert pastes it in some GTK apps. Elsewhere it
+    /// reads as empty and writes are no-ops.
+    Primary,
+}
+
 pub trait Clipboard {
-    fn read_text(&mut self) -> Option<String>;
-    fn write_text(&mut self, text: &str) -> Result<(), String>;
+    fn read_text(&mut self, selection: Selection) -> Option<String>;
+    fn write_text(&mut self, selection: Selection, text: &str) -> Result<(), String>;
 }
 
 pub trait PasteKey {
@@ -18,18 +26,20 @@ pub enum Delivery {
     CopiedOnly { reason: String },
 }
 
-/// Puts `text` on the clipboard, presses paste, then restores the previous
-/// text unless the user copied something else in the meantime.
+/// Puts `text` on the clipboard and primary selection, presses paste, then
+/// restores each selection's previous text unless the user changed it in
+/// the meantime.
 pub fn deliver(
     text: &str,
     clipboard: &mut dyn Clipboard,
     key: Option<&dyn PasteKey>,
     wait: &dyn Fn(u64),
 ) -> Result<Delivery, String> {
-    let previous = clipboard.read_text();
-    clipboard
-        .write_text(text)
-        .map_err(|e| lost_text_message(&e, text))?;
+    let previous = Previous {
+        clipboard: clipboard.read_text(Selection::Clipboard),
+        primary: clipboard.read_text(Selection::Primary),
+    };
+    write_both(clipboard, text)?;
 
     let Some(key) = key else {
         return Ok(copied_only("no paste key backend"));
@@ -39,11 +49,37 @@ pub fn deliver(
     }
 
     wait(RESTORE_DELAY_MS);
-    if let Err(e) = restore_if_untouched(clipboard, previous, text) {
-        // The text is already pasted; a failed restore must not turn that into an error.
-        eprintln!("[martin] clipboard restore failed: {e}");
-    }
+    restore(clipboard, previous, text);
     Ok(Delivery::Pasted)
+}
+
+struct Previous {
+    clipboard: Option<String>,
+    primary: Option<String>,
+}
+
+fn write_both(clipboard: &mut dyn Clipboard, text: &str) -> Result<(), String> {
+    clipboard
+        .write_text(Selection::Clipboard, text)
+        .map_err(|e| lost_text_message(&e, text))?;
+    // Best-effort: CLIPBOARD already holds the text, so paste can proceed.
+    if let Err(e) = clipboard.write_text(Selection::Primary, text) {
+        eprintln!("[martin] primary selection write failed: {e}");
+    }
+    Ok(())
+}
+
+/// The text is already pasted; a failed restore must not turn that into an error.
+fn restore(clipboard: &mut dyn Clipboard, previous: Previous, dictated: &str) {
+    let selections = [
+        (Selection::Clipboard, previous.clipboard),
+        (Selection::Primary, previous.primary),
+    ];
+    for (selection, previous) in selections {
+        if let Err(e) = restore_if_untouched(clipboard, selection, previous, dictated) {
+            eprintln!("[martin] {selection:?} restore failed: {e}");
+        }
+    }
 }
 
 /// Text that never reached the clipboard would otherwise be gone.
@@ -63,14 +99,15 @@ fn copied_only(reason: &str) -> Delivery {
 
 fn restore_if_untouched(
     clipboard: &mut dyn Clipboard,
+    selection: Selection,
     previous: Option<String>,
     dictated: &str,
 ) -> Result<(), String> {
     let Some(previous) = previous else {
         return Ok(());
     };
-    if clipboard.read_text().as_deref() == Some(dictated) {
-        clipboard.write_text(&previous)?;
+    if clipboard.read_text(selection).as_deref() == Some(dictated) {
+        clipboard.write_text(selection, &previous)?;
     }
     Ok(())
 }
@@ -89,25 +126,49 @@ impl ArboardClipboard {
 }
 
 impl Clipboard for ArboardClipboard {
-    fn read_text(&mut self) -> Option<String> {
-        self.inner.get_text().ok()
+    fn read_text(&mut self, selection: Selection) -> Option<String> {
+        match selection {
+            Selection::Clipboard => self.inner.get_text().ok(),
+            Selection::Primary => self.read_primary(),
+        }
     }
 
-    fn write_text(&mut self, text: &str) -> Result<(), String> {
-        self.inner.set_text(text).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "linux")]
-        {
-            use arboard::{LinuxClipboardKind, SetExtLinux};
-            // Best-effort: CLIPBOARD already holds the text, so paste can proceed.
-            if let Err(e) = self
-                .inner
-                .set()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text(text)
-            {
-                eprintln!("[martin] primary selection write failed: {e}");
-            }
+    fn write_text(&mut self, selection: Selection, text: &str) -> Result<(), String> {
+        match selection {
+            Selection::Clipboard => self.inner.set_text(text).map_err(|e| e.to_string()),
+            Selection::Primary => self.write_primary(text),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ArboardClipboard {
+    fn read_primary(&mut self) -> Option<String> {
+        use arboard::{GetExtLinux, LinuxClipboardKind};
+        self.inner
+            .get()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text()
+            .ok()
+    }
+
+    fn write_primary(&mut self, text: &str) -> Result<(), String> {
+        use arboard::{LinuxClipboardKind, SetExtLinux};
+        self.inner
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text(text)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ArboardClipboard {
+    fn read_primary(&mut self) -> Option<String> {
+        None
+    }
+
+    fn write_primary(&mut self, _text: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -117,17 +178,20 @@ pub mod fakes {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{Clipboard, PasteKey};
+    use super::{Clipboard, PasteKey, Selection};
 
     /// Clones share state, so a `wait` closure can mutate the clipboard
     /// while `deliver` holds it.
     #[derive(Clone, Default)]
     pub struct FakeClipboard {
         pub content: Arc<Mutex<Option<String>>>,
+        /// CLIPBOARD writes only.
         pub writes: Arc<Mutex<Vec<String>>>,
         pub fail_write: bool,
-        /// Writes after this many successful ones fail.
+        /// CLIPBOARD writes after this many successful ones fail.
         pub fail_write_after: Option<usize>,
+        pub primary: Arc<Mutex<Option<String>>>,
+        pub fail_primary_write: bool,
     }
 
     impl FakeClipboard {
@@ -144,14 +208,12 @@ pub mod fakes {
         pub fn writes(&self) -> Vec<String> {
             self.writes.lock().unwrap().clone()
         }
-    }
 
-    impl Clipboard for FakeClipboard {
-        fn read_text(&mut self) -> Option<String> {
-            self.content()
+        pub fn primary(&self) -> Option<String> {
+            self.primary.lock().unwrap().clone()
         }
 
-        fn write_text(&mut self, text: &str) -> Result<(), String> {
+        fn write_clipboard(&mut self, text: &str) -> Result<(), String> {
             let done = self.writes.lock().unwrap().len();
             if self.fail_write || self.fail_write_after.is_some_and(|n| done >= n) {
                 return Err("write failed".to_string());
@@ -159,6 +221,30 @@ pub mod fakes {
             self.writes.lock().unwrap().push(text.to_string());
             *self.content.lock().unwrap() = Some(text.to_string());
             Ok(())
+        }
+
+        fn write_primary(&mut self, text: &str) -> Result<(), String> {
+            if self.fail_primary_write {
+                return Err("primary write failed".to_string());
+            }
+            *self.primary.lock().unwrap() = Some(text.to_string());
+            Ok(())
+        }
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn read_text(&mut self, selection: Selection) -> Option<String> {
+            match selection {
+                Selection::Clipboard => self.content(),
+                Selection::Primary => self.primary(),
+            }
+        }
+
+        fn write_text(&mut self, selection: Selection, text: &str) -> Result<(), String> {
+            match selection {
+                Selection::Clipboard => self.write_clipboard(text),
+                Selection::Primary => self.write_primary(text),
+            }
         }
     }
 
@@ -307,6 +393,64 @@ mod tests {
         let kept = message.chars().filter(|c| *c == 'é').count();
         assert_eq!(kept, LOST_TEXT_MAX_CHARS);
         assert!(message.ends_with('…'), "{message}");
+    }
+
+    fn with_selections(clipboard: &str, primary: &str) -> FakeClipboard {
+        let fake = FakeClipboard::with_content(clipboard);
+        *fake.primary.lock().unwrap() = Some(primary.to_string());
+        fake
+    }
+
+    #[test]
+    fn each_selection_is_restored_to_its_own_previous_text() {
+        let mut clipboard = with_selections("copied", "selected");
+        let result = deliver(
+            "dictated",
+            &mut clipboard,
+            Some(&FakeKey::default()),
+            &no_wait,
+        );
+        assert_eq!(result, Ok(Delivery::Pasted));
+        assert_eq!(clipboard.content(), Some("copied".to_string()));
+        assert_eq!(clipboard.primary(), Some("selected".to_string()));
+    }
+
+    #[test]
+    fn dictated_text_is_written_to_the_primary_selection_too() {
+        let mut clipboard = with_selections("copied", "selected");
+        deliver("dictated", &mut clipboard, None, &no_wait).unwrap();
+        assert_eq!(clipboard.content(), Some("dictated".to_string()));
+        assert_eq!(clipboard.primary(), Some("dictated".to_string()));
+    }
+
+    #[test]
+    fn primary_is_not_restored_when_the_user_selected_text_meanwhile() {
+        let mut clipboard = with_selections("copied", "selected");
+        let shared = clipboard.clone();
+        let user_selects =
+            move |_: u64| *shared.primary.lock().unwrap() = Some("new selection".into());
+        deliver(
+            "dictated",
+            &mut clipboard,
+            Some(&FakeKey::default()),
+            &user_selects,
+        )
+        .unwrap();
+        assert_eq!(clipboard.primary(), Some("new selection".to_string()));
+        assert_eq!(clipboard.content(), Some("copied".to_string()));
+    }
+
+    #[test]
+    fn a_primary_write_failure_does_not_stop_the_paste() {
+        let mut clipboard = FakeClipboard {
+            fail_primary_write: true,
+            ..with_selections("copied", "selected")
+        };
+        let key = FakeKey::default();
+        let result = deliver("dictated", &mut clipboard, Some(&key), &no_wait);
+        assert_eq!(result, Ok(Delivery::Pasted));
+        assert_eq!(key.sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(clipboard.primary(), Some("selected".to_string()));
     }
 
     #[test]
