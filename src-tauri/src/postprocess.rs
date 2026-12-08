@@ -107,11 +107,7 @@ pub fn replace_voice_commands(text: &str) -> String {
     // Fold to lowercase AND strip Portuguese accents so commands like
     // "novo parágrafo" still match when whisper drops the accent
     // ("novo paragrafo").
-    let lower_folded: Vec<char> = text
-        .to_lowercase()
-        .chars()
-        .map(fold_pt_char)
-        .collect();
+    let lower_folded: Vec<char> = text.to_lowercase().chars().map(fold_pt_char).collect();
     let original: Vec<char> = text.chars().collect();
     let mut i = 0;
 
@@ -143,8 +139,7 @@ pub fn replace_voice_commands(text: &str) -> String {
             // Special case: "fecha aspas" (closing quote) should eat the leading space,
             // but "abre aspas" (opening quote) should not.
             let is_closing_quote = phrase == "fecha aspas";
-            if matches!(replacement, "\n" | "\n\n" | "." | "," | "?" | "!")
-                && result.ends_with(' ')
+            if matches!(replacement, "\n" | "\n\n" | "." | "," | "?" | "!") && result.ends_with(' ')
             {
                 result.pop();
             }
@@ -155,8 +150,10 @@ pub fn replace_voice_commands(text: &str) -> String {
             i = after_idx;
             // Eat one trailing space after the command.
             // For newlines, always eat; for any quote, always eat.
-            if i < original.len() && original[i] == ' '
-                && matches!(replacement, "\n" | "\n\n" | "\"") {
+            if i < original.len()
+                && original[i] == ' '
+                && matches!(replacement, "\n" | "\n\n" | "\"")
+            {
                 i += 1;
             }
             matched = true;
@@ -314,10 +311,7 @@ mod tests {
             replace_voice_commands("isso ponto de interrogação"),
             "isso?"
         );
-        assert_eq!(
-            replace_voice_commands("uau ponto de exclamação"),
-            "uau!"
-        );
+        assert_eq!(replace_voice_commands("uau ponto de exclamação"), "uau!");
     }
 
     #[test]
@@ -334,19 +328,13 @@ mod tests {
             replace_voice_commands("Novo Parágrafo segundo"),
             "\n\nsegundo"
         );
-        assert_eq!(
-            replace_voice_commands("texto VÍRGULA mais"),
-            "texto, mais"
-        );
+        assert_eq!(replace_voice_commands("texto VÍRGULA mais"), "texto, mais");
     }
 
     #[test]
     fn voice_commands_ignore_substring_inside_word() {
         // "vírgula" inside a longer word should NOT match
-        assert_eq!(
-            replace_voice_commands("avírgulab"),
-            "avírgulab"
-        );
+        assert_eq!(replace_voice_commands("avírgulab"), "avírgulab");
     }
 
     #[test]
@@ -375,10 +363,7 @@ mod tests {
             replace_voice_commands("primeiro ponto paragrafo segundo"),
             "primeiro\n\nsegundo"
         );
-        assert_eq!(
-            replace_voice_commands("texto virgula mais"),
-            "texto, mais"
-        );
+        assert_eq!(replace_voice_commands("texto virgula mais"), "texto, mais");
         assert_eq!(
             replace_voice_commands("isso ponto de interrogacao"),
             "isso?"
@@ -403,19 +388,13 @@ mod tests {
 
     #[test]
     fn strip_leading_line_noise_handles_multiple_punctuation() {
-        assert_eq!(
-            strip_leading_line_noise(",, ; texto"),
-            "texto"
-        );
+        assert_eq!(strip_leading_line_noise(",, ; texto"), "texto");
     }
 
     #[test]
     fn strip_leading_line_noise_preserves_intentional_question_mark() {
         // ?/! at line start are unusual but might be intentional.
-        assert_eq!(
-            strip_leading_line_noise("? texto"),
-            "? texto"
-        );
+        assert_eq!(strip_leading_line_noise("? texto"), "? texto");
     }
 
     #[test]

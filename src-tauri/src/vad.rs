@@ -45,7 +45,9 @@ mod tests {
 
     #[test]
     fn rms_of_sign_alternating_signal_equals_amplitude() {
-        let samples: Vec<f32> = (0..1000).map(|i| if i % 2 == 0 { 0.3 } else { -0.3 }).collect();
+        let samples: Vec<f32> = (0..1000)
+            .map(|i| if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
         // 0.3 is not exactly representable in f32; allow slightly looser bound
         assert!((rms(&samples) - 0.3).abs() < 1e-5);
     }
