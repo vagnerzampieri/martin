@@ -1,6 +1,9 @@
 use serde::Serialize;
 
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+pub mod desktop_entry;
+pub mod hotkey;
 pub mod paste_key;
 pub mod push_to_talk;
 
