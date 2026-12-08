@@ -38,8 +38,8 @@ impl Recorder for MicRecorder {
 
 pub struct DictatedText {
     pub text: String,
-    /// The transcriber was busy at release. The focused window may have
-    /// changed meanwhile, so the text is only copied, never pasted.
+    /// An app job held the transcriber at release. The focused window may
+    /// have changed meanwhile, so the text is only copied, never pasted.
     pub waited: bool,
 }
 

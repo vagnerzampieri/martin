@@ -3,7 +3,7 @@
 //! a second model: it doubles memory on weak machines.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Acquire {
@@ -91,6 +91,80 @@ impl Drop for AppClaim {
     }
 }
 
+pub enum GlobalAttempt<T> {
+    /// `None` content means load the model now; the claim keeps others waiting.
+    Claimed(GlobalClaim, Option<T>),
+    Busy(Holders),
+}
+
+/// Decides and claims under the slot lock, so the holder mark is set in the
+/// same critical section that saw the slot.
+pub fn try_claim_for_global<T>(
+    slot: &Mutex<Option<T>>,
+    marks: &Arc<HolderMarks>,
+) -> Result<GlobalAttempt<T>, String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    let holders = marks.holders();
+    if global_acquire(slot.is_some(), holders) == Acquire::Wait {
+        return Ok(GlobalAttempt::Busy(holders));
+    }
+    Ok(GlobalAttempt::Claimed(
+        HolderMarks::claim_global(marks),
+        slot.take(),
+    ))
+}
+
+pub struct GlobalTake<T> {
+    pub claim: GlobalClaim,
+    pub cached: Option<T>,
+    /// An app job had the transcriber, so the focused window may have
+    /// changed since the release. Waiting on the preload does not count.
+    pub waited: bool,
+}
+
+/// Waits with no limit: the samples are already recorded, and dropping them
+/// would lose the dictation.
+pub fn claim_for_global<T>(
+    slot: &Mutex<Option<T>>,
+    marks: &Arc<HolderMarks>,
+    mut sleep: impl FnMut(),
+) -> Result<GlobalTake<T>, String> {
+    let mut waited = false;
+    loop {
+        match try_claim_for_global(slot, marks)? {
+            GlobalAttempt::Claimed(claim, cached) => {
+                return Ok(GlobalTake {
+                    claim,
+                    cached,
+                    waited,
+                })
+            }
+            GlobalAttempt::Busy(holders) => waited |= holders.apps > 0,
+        }
+        sleep();
+    }
+}
+
+/// For app paths: `Some((claim, slot content))` to proceed (`None` content
+/// means load their own), or `None` while global dictation has it out.
+pub fn try_take_for_app<T>(
+    slot: &Mutex<Option<T>>,
+    marks: &Arc<HolderMarks>,
+) -> Result<Option<(AppClaim, Option<T>)>, String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if app_acquire(slot.is_some(), marks.holders()) == Acquire::Wait {
+        return Ok(None);
+    }
+    Ok(Some((HolderMarks::claim_app(marks), slot.take())))
+}
+
+pub fn put_back<T>(slot: &Mutex<Option<T>>, transcriber: T) {
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(transcriber);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +218,96 @@ mod tests {
         assert_eq!(marks.holders(), holders(false, 1));
         drop(second_app);
         assert_eq!(marks.holders(), holders(false, 0));
+    }
+
+    type Slot = Mutex<Option<&'static str>>;
+
+    fn slot_with(model: Option<&'static str>) -> (Slot, Arc<HolderMarks>) {
+        (Mutex::new(model), Arc::new(HolderMarks::default()))
+    }
+
+    #[test]
+    fn global_takes_the_cached_model_without_waiting() {
+        let (slot, marks) = slot_with(Some("model"));
+        let taken = claim_for_global(&slot, &marks, || panic!("must not wait")).unwrap();
+        assert_eq!(taken.cached, Some("model"));
+        assert!(!taken.waited);
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(marks.holders(), holders(true, 0));
+    }
+
+    #[test]
+    fn global_loads_its_own_when_the_slot_is_empty_and_nobody_holds_it() {
+        let (slot, marks) = slot_with(None);
+        let taken = claim_for_global(&slot, &marks, || panic!("must not wait")).unwrap();
+        assert_eq!(taken.cached, None);
+        assert!(!taken.waited);
+    }
+
+    #[test]
+    fn waiting_for_an_app_job_marks_the_dictation_as_waited() {
+        let (slot, marks) = slot_with(None);
+        let mut app = Some(HolderMarks::claim_app(&marks));
+        let taken = claim_for_global(&slot, &marks, || {
+            put_back(&slot, "model");
+            app.take();
+        })
+        .unwrap();
+        assert_eq!(taken.cached, Some("model"));
+        assert!(taken.waited);
+    }
+
+    #[test]
+    fn waiting_for_the_preload_does_not_mark_the_dictation_as_waited() {
+        let (slot, marks) = slot_with(None);
+        let mut preload = Some(HolderMarks::claim_global(&marks));
+        let taken = claim_for_global(&slot, &marks, || {
+            put_back(&slot, "model");
+            preload.take();
+        })
+        .unwrap();
+        assert_eq!(taken.cached, Some("model"));
+        assert!(!taken.waited);
+    }
+
+    #[test]
+    fn global_waits_for_as_long_as_an_app_job_holds_the_model() {
+        let (slot, marks) = slot_with(None);
+        let mut app = Some(HolderMarks::claim_app(&marks));
+        let mut sleeps = 0;
+        // Well past the old ten-minute cap (3000 polls).
+        let taken = claim_for_global(&slot, &marks, || {
+            sleeps += 1;
+            if sleeps == 10_000 {
+                put_back(&slot, "model");
+                app.take();
+            }
+        })
+        .unwrap();
+        assert_eq!(taken.cached, Some("model"));
+        assert_eq!(sleeps, 10_000);
+    }
+
+    #[test]
+    fn an_app_waits_while_global_dictation_has_the_model_out() {
+        let (slot, marks) = slot_with(Some("model"));
+        let global = claim_for_global(&slot, &marks, || {}).unwrap();
+        assert!(try_take_for_app(&slot, &marks).unwrap().is_none());
+        put_back(&slot, global.cached.unwrap());
+        drop(global.claim);
+        let (_claim, cached) = try_take_for_app(&slot, &marks).unwrap().unwrap();
+        assert_eq!(cached, Some("model"));
+        assert_eq!(marks.holders(), holders(false, 1));
+    }
+
+    #[test]
+    fn a_held_global_claim_makes_a_second_attempt_busy() {
+        let (slot, marks) = slot_with(None);
+        let _preload = HolderMarks::claim_global(&marks);
+        assert!(matches!(
+            try_claim_for_global(&slot, &marks),
+            Ok(GlobalAttempt::Busy(_))
+        ));
     }
 
     #[test]

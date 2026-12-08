@@ -16,7 +16,7 @@ use tauri::{Emitter, Manager, State};
 use global_dictation::controller::{self, GlobalDictationState, GlobalDictationStatus, Trigger};
 use global_dictation::service::DictatedText;
 use global_dictation::shared_transcriber::{
-    app_acquire, global_acquire, Acquire, AppClaim, GlobalClaim, HolderMarks,
+    self, AppClaim, GlobalAttempt, GlobalClaim, HolderMarks,
 };
 
 use audio::capture::{finalize_recording, AudioCapture};
@@ -727,7 +727,8 @@ async fn download_whisper_model(
 }
 
 const TRANSCRIBER_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-const TRANSCRIBER_MAX_POLLS: u32 = 10 * 60 * 5; // 10 minutes at 200 ms
+/// App paths give up after 10 minutes at 200 ms; global dictation waits.
+const TRANSCRIBER_MAX_POLLS: u32 = 10 * 60 * 5;
 
 /// Global dictation must never start a silent download from a hotkey.
 fn load_downloaded_model(data_dir: &std::path::Path) -> Result<Transcriber, String> {
@@ -737,67 +738,36 @@ fn load_downloaded_model(data_dir: &std::path::Path) -> Result<Transcriber, Stri
     Transcriber::new(&model::model_path(data_dir))
 }
 
-/// Decides and claims under the slot lock, so the holder mark is set in the
-/// same critical section that saw the slot. `None` means wait.
-fn try_claim_for_global(
-    state: &AppState,
-) -> Result<Option<(GlobalClaim, Option<Transcriber>)>, String> {
-    let mut slot = state.transcriber.lock().map_err(|e| e.to_string())?;
-    let holders = state.transcriber_holders.holders();
-    if global_acquire(slot.is_some(), holders) == Acquire::Wait {
-        return Ok(None);
-    }
-    let claim = HolderMarks::claim_global(&state.transcriber_holders);
-    Ok(Some((claim, slot.take())))
-}
-
 fn put_back_transcriber(state: &AppState, transcriber: Transcriber) {
-    let mut slot = state
-        .transcriber
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(transcriber);
+    shared_transcriber::put_back(&state.transcriber, transcriber);
 }
 
 struct GlobalTake {
     claim: GlobalClaim,
     transcriber: Transcriber,
-    /// The first claim attempt had to wait for another holder.
     waited: bool,
 }
 
 /// The model loads outside the slot lock; the claim keeps others waiting.
 fn take_for_global(state: &AppState) -> Result<GlobalTake, String> {
-    let mut attempts = 0;
-    let (claim, cached) = controller::poll_until(
-        TRANSCRIBER_MAX_POLLS,
-        || {
-            attempts += 1;
-            try_claim_for_global(state)
-        },
+    let taken = shared_transcriber::claim_for_global(
+        &state.transcriber,
+        &state.transcriber_holders,
         || std::thread::sleep(TRANSCRIBER_POLL),
     )?;
-    let transcriber = match cached {
+    let transcriber = match taken.cached {
         Some(transcriber) => transcriber,
         None => load_downloaded_model(&state.data_dir)?,
     };
     Ok(GlobalTake {
-        claim,
+        claim: taken.claim,
         transcriber,
-        waited: attempts > 1,
+        waited: taken.waited,
     })
 }
 
-/// For app paths: `Some((claim, slot content))` to proceed (`None` content
-/// means load their own), or `None` while global dictation has it out.
 fn try_take_for_app(state: &AppState) -> Result<Option<(AppClaim, Option<Transcriber>)>, String> {
-    let mut slot = state.transcriber.lock().map_err(|e| e.to_string())?;
-    let holders = state.transcriber_holders.holders();
-    if app_acquire(slot.is_some(), holders) == Acquire::Wait {
-        return Ok(None);
-    }
-    let claim = HolderMarks::claim_app(&state.transcriber_holders);
-    Ok(Some((claim, slot.take())))
+    shared_transcriber::try_take_for_app(&state.transcriber, &state.transcriber_holders)
 }
 
 const WAIT_FOR_GLOBAL: &str = "Timed out waiting for global dictation to release the transcriber";
@@ -868,7 +838,10 @@ fn preload_transcriber(app: &tauri::AppHandle) {
             return;
         }
         // A claim already held (a press or another preload) means no second load.
-        let Ok(Some((claim, cached))) = try_claim_for_global(&state) else {
+        let Ok(GlobalAttempt::Claimed(claim, cached)) = shared_transcriber::try_claim_for_global(
+            &state.transcriber,
+            &state.transcriber_holders,
+        ) else {
             return;
         };
         let loaded = match cached {
