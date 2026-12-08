@@ -70,12 +70,57 @@ pub struct Completion {
     pub segments: Vec<Segment>,
 }
 
-/// Keeps a whisper segment with the same cleanup the final text gets,
-/// dropping segments that are left empty (silence, suppressed noise).
-fn push_segment(segments: &mut Vec<Segment>, mut seg: Segment) {
-    seg.text = crate::postprocess::normalize(seg.text.trim());
-    if !seg.text.is_empty() {
-        segments.push(seg);
+/// Text and timed segments gathered from whisper during one finalize run.
+#[derive(Default)]
+struct Accumulator {
+    text: String,
+    segments: Vec<Segment>,
+}
+
+impl Accumulator {
+    fn new(prefix: String) -> Self {
+        Self {
+            text: prefix,
+            segments: Vec::new(),
+        }
+    }
+
+    /// Appends a whisper segment and returns the raw text so far, or `None`
+    /// when the segment is blank.
+    fn add(&mut self, seg: Segment) -> Option<&str> {
+        let trimmed = seg.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // A trailing separator from the prefix (e.g. "\n\n" for a paragraph
+        // break) already splits the words.
+        if !self.text.is_empty() && !self.text.ends_with(char::is_whitespace) {
+            self.text.push(' ');
+        }
+        self.text.push_str(trimmed);
+        self.push_segment(seg);
+        Some(&self.text)
+    }
+
+    /// Keeps the segment with the same cleanup the final text gets,
+    /// dropping it when nothing is left (punctuation noise, lone commands).
+    fn push_segment(&mut self, mut seg: Segment) {
+        seg.text = crate::postprocess::normalize(seg.text.trim());
+        if !seg.text.is_empty() {
+            self.segments.push(seg);
+        }
+    }
+
+    fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+
+    fn into_completion(self, duration_secs: f64) -> Completion {
+        Completion {
+            final_text: crate::postprocess::normalize(&self.text),
+            duration_secs,
+            segments: self.segments,
+        }
     }
 }
 
@@ -167,10 +212,8 @@ pub fn run_finalize_dictation(
         committed_prefix.len()
     );
 
-    let accumulated = Arc::new(Mutex::new(committed_prefix.clone()));
+    let accumulated = Arc::new(Mutex::new(Accumulator::new(committed_prefix.clone())));
     let acc_for_callback = accumulated.clone();
-    let segments = Arc::new(Mutex::new(Vec::new()));
-    let segments_for_callback = segments.clone();
     let store_for_callback = store.clone();
     let app_for_callback = app_handle.clone();
     let last_persist = Arc::new(Mutex::new(Instant::now()));
@@ -188,36 +231,18 @@ pub fn run_finalize_dictation(
     };
 
     let on_segment = move |seg: Segment| {
-        let trimmed = seg.text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        // Lock guards may be poisoned if a previous callback panicked.
-        // Skip the segment on poison rather than propagate panic into
-        // whisper's inference thread.
+        // A poisoned lock means an earlier callback panicked. Skip the
+        // segment rather than propagate a panic into whisper's thread.
         let new_text = match acc_for_callback.lock() {
-            Ok(mut acc) => {
-                if acc.is_empty()
-                    || acc
-                        .chars()
-                        .last()
-                        .map(|c| c.is_whitespace())
-                        .unwrap_or(false)
-                {
-                    // Either fresh accumulator or prefix already supplied a
-                    // separator (e.g. trailing "\n\n" for a paragraph break).
-                    acc.push_str(trimmed);
-                } else {
-                    acc.push(' ');
-                    acc.push_str(trimmed);
-                }
-                acc.clone()
+            Ok(mut acc) => match acc.add(seg) {
+                Some(text) => text.to_string(),
+                None => return,
+            },
+            Err(_) => {
+                eprintln!("[finalize id={}] accumulator poisoned; segment skipped", id);
+                return;
             }
-            Err(_) => return,
         };
-        if let Ok(mut segs) = segments_for_callback.lock() {
-            push_segment(&mut segs, seg);
-        }
 
         // Debounced persistence: write at most once per PERSIST_DEBOUNCE_MS.
         // The final authoritative write happens in finish_job's Complete arm.
@@ -262,17 +287,14 @@ pub fn run_finalize_dictation(
     // (deleting work the user actually got back).
     match result {
         Ok(_) => {
-            let raw_final = accumulated
-                .lock()
-                .map(|a| a.clone())
-                .unwrap_or(committed_prefix);
-            let final_text = crate::postprocess::normalize(&raw_final);
-            eprintln!("[finalize id={}] complete: {} chars", id, final_text.len());
-            FinalizeOutcome::Complete(Completion {
-                final_text,
-                duration_secs,
-                segments: take_segments(&segments),
-            })
+            let completion =
+                take_accumulator(&accumulated, committed_prefix).into_completion(duration_secs);
+            eprintln!(
+                "[finalize id={}] complete: {} chars",
+                id,
+                completion.final_text.len()
+            );
+            FinalizeOutcome::Complete(completion)
         }
         Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
             eprintln!("[finalize id={}] cancelled", id);
@@ -284,11 +306,8 @@ pub fn run_finalize_dictation(
             // from segments produced before the failure OR from the prefix we
             // started with — complete with that text. Losing the un-transcribed
             // tail is strictly better than discarding the whole dictation.
-            let fallback = accumulated
-                .lock()
-                .map(|a| a.clone())
-                .unwrap_or_else(|_| committed_prefix.clone());
-            if fallback.trim().is_empty() {
+            let fallback = take_accumulator(&accumulated, committed_prefix);
+            if !fallback.has_text() {
                 eprintln!("[finalize id={}] error: {} (no fallback text)", id, e);
                 FinalizeOutcome::Error(e)
             } else {
@@ -296,24 +315,24 @@ pub fn run_finalize_dictation(
                     "[finalize id={}] error: {} — completing with fallback text ({} chars)",
                     id,
                     e,
-                    fallback.trim().len()
+                    fallback.text.trim().len()
                 );
-                let final_text = crate::postprocess::normalize(&fallback);
-                FinalizeOutcome::Complete(Completion {
-                    final_text,
-                    duration_secs,
-                    segments: take_segments(&segments),
-                })
+                FinalizeOutcome::Complete(fallback.into_completion(duration_secs))
             }
         }
     }
 }
 
-fn take_segments(segments: &Mutex<Vec<Segment>>) -> Vec<Segment> {
-    segments
-        .lock()
-        .map(|mut s| std::mem::take(&mut *s))
-        .unwrap_or_default()
+/// Moves the run's result out of the shared accumulator. If a callback
+/// panicked and poisoned it, falls back to the text committed before the run.
+fn take_accumulator(accumulated: &Mutex<Accumulator>, committed_prefix: String) -> Accumulator {
+    match accumulated.lock() {
+        Ok(mut acc) => std::mem::take(&mut *acc),
+        Err(_) => {
+            eprintln!("[finalize] accumulator poisoned; keeping the committed prefix only");
+            Accumulator::new(committed_prefix)
+        }
+    }
 }
 
 /// Loads the WAV at `wav_path` then runs the same finalize loop as the
@@ -358,19 +377,30 @@ struct CompletePayload {
 
 /// Saves the transcription, and only once it is safely stored releases the
 /// source recording. On failure the WAV and its pending row stay, so the
-/// user can transcribe it again instead of losing the audio.
+/// user can transcribe it again, and the final text is still written on
+/// its own: in-app dictation has no audio left to retry from.
 fn save_completion(
     store: &Store,
     job: &TranscriptionJob,
     completion: &Completion,
 ) -> Result<(), String> {
     let segments = segments_to_store(&job.kind, &completion.segments);
-    store.complete_with_segments(
+    if let Err(e) = store.complete_with_segments(
         job.id,
         &completion.final_text,
         completion.duration_secs,
         segments,
-    )?;
+    ) {
+        if let Err(text_err) =
+            store.update_text(job.id, &completion.final_text, completion.duration_secs)
+        {
+            eprintln!(
+                "[finish_job id={}] could not keep the final text either: {}",
+                job.id, text_err
+            );
+        }
+        return Err(e);
+    }
 
     if let JobKind::PendingFile {
         wav_path,
@@ -380,7 +410,12 @@ fn save_completion(
         if let Err(e) = std::fs::remove_file(wav_path) {
             eprintln!("[finish_job] failed to remove WAV {:?}: {}", wav_path, e);
         }
-        let _ = store.delete_pending(*pending_id);
+        if let Err(e) = store.delete_pending(*pending_id) {
+            eprintln!(
+                "[finish_job] failed to delete pending {}: {}",
+                pending_id, e
+            );
+        }
     }
     Ok(())
 }
@@ -399,21 +434,24 @@ pub fn finish_job(
     let id = job.id;
     match outcome {
         FinalizeOutcome::Complete(completion) => {
-            if let Ok(s) = store.lock() {
-                if let Err(e) = save_completion(&s, &job, &completion) {
-                    eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
-                    let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: e });
-                    return;
-                }
-
-                if let Ok(t) = s.get(id) {
+            // Every branch must emit a terminal event, or the UI waits forever.
+            let saved = store
+                .lock()
+                .map_err(|_| "Database unavailable".to_string())
+                .and_then(|s| {
+                    save_completion(&s, &job, &completion)?;
+                    s.get(id)
+                });
+            match saved {
+                Ok(transcription) => {
                     let _ = app_handle.emit(
                         "transcription://complete",
-                        CompletePayload {
-                            id,
-                            transcription: t,
-                        },
+                        CompletePayload { id, transcription },
                     );
+                }
+                Err(e) => {
+                    eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
+                    let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: e });
                 }
             }
         }
@@ -483,43 +521,67 @@ mod tests {
         }
     }
 
+    fn timed(start_ms: i64, end_ms: i64, text: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
     #[test]
-    fn push_segment_normalizes_text() {
-        let mut segments = Vec::new();
+    fn accumulator_joins_segments_with_a_space() {
+        let mut acc = Accumulator::new(String::new());
 
-        push_segment(&mut segments, seg("  olá , mundo"));
+        acc.add(timed(0, 900, " Olá"));
+        let text = acc.add(timed(900, 1800, " mundo")).map(str::to_string);
 
+        assert_eq!(text.as_deref(), Some("Olá mundo"));
+    }
+
+    #[test]
+    fn accumulator_keeps_the_paragraph_break_from_the_prefix() {
+        let mut acc = Accumulator::new("Antes.\n\n".into());
+
+        let text = acc.add(timed(0, 900, " depois")).map(str::to_string);
+
+        assert_eq!(text.as_deref(), Some("Antes.\n\ndepois"));
+    }
+
+    #[test]
+    fn accumulator_ignores_blank_segments() {
+        let mut acc = Accumulator::new("Antes".into());
+
+        assert!(acc.add(timed(0, 900, "   ")).is_none());
+        assert!(acc.into_completion(1.0).segments.is_empty());
+    }
+
+    #[test]
+    fn accumulator_completion_normalizes_text_and_keeps_timestamps() {
+        let mut acc = Accumulator::new(String::new());
+        acc.add(timed(0, 1500, " olá vírgula tudo bem"));
+        acc.add(timed(1500, 3000, " como vai ponto de interrogação"));
+
+        let completion = acc.into_completion(3.0);
+
+        assert_eq!(completion.final_text, "Olá, tudo bem como vai?");
+        assert_eq!(completion.duration_secs, 3.0);
         assert_eq!(
-            segments,
-            vec![seg(&crate::postprocess::normalize("olá , mundo"))]
+            completion.segments,
+            vec![
+                timed(0, 1500, "Olá, tudo bem"),
+                timed(1500, 3000, "Como vai?")
+            ]
         );
     }
 
     #[test]
-    fn push_segment_drops_text_that_normalizes_to_empty() {
-        let mut segments = Vec::new();
+    fn accumulator_drops_segments_left_empty_by_cleanup() {
+        let mut acc = Accumulator::new(String::new());
 
-        push_segment(&mut segments, seg("   "));
+        acc.add(timed(0, 900, " ..."));
 
-        assert!(segments.is_empty());
-    }
-
-    #[test]
-    fn pending_file_jobs_store_their_segments() {
-        let kind = JobKind::PendingFile {
-            wav_path: PathBuf::from("/tmp/foo.wav"),
-            pending_id: 1,
-        };
-        let segments = [seg("Olá")];
-
-        assert_eq!(segments_to_store(&kind, &segments), &segments);
-    }
-
-    #[test]
-    fn dictation_jobs_store_no_segments() {
-        let segments = [seg("Olá")];
-
-        assert!(segments_to_store(&JobKind::Dictation, &segments).is_empty());
+        assert!(acc.into_completion(1.0).segments.is_empty());
     }
 
     fn pending_file_job(store: &Store, id: i64) -> (TranscriptionJob, tempfile::TempPath, i64) {
@@ -569,5 +631,41 @@ mod tests {
         assert!(result.is_err());
         assert!(wav.exists());
         assert!(store.get_pending(pending_id).is_ok());
+    }
+
+    #[test]
+    fn dictation_completion_stores_no_segments() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Ditado", "pt").unwrap();
+        let job = TranscriptionJob::new(id, JobKind::Dictation);
+
+        save_completion(&store, &job, &completion()).unwrap();
+
+        assert_eq!(store.get(id).unwrap().text, "Olá.");
+        assert!(store.list_segments(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_save_still_keeps_the_final_text() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_segments BEFORE INSERT ON transcription_segments
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        let (job, wav, _) = pending_file_job(&store, id);
+
+        let result = save_completion(&store, &job, &completion());
+
+        assert!(result.is_err());
+        assert!(wav.exists());
+        let t = store.get(id).unwrap();
+        assert_eq!(t.text, "Olá.");
+        assert_eq!(t.status, "partial");
     }
 }

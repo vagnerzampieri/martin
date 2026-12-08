@@ -143,23 +143,7 @@ impl Store {
         if affected == 0 {
             return Err(format!("Transcription with id {} not found", id));
         }
-        tx.execute(
-            "DELETE FROM transcription_segments WHERE transcription_id = ?1",
-            params![id],
-        )
-        .map_err(|e| format!("Failed to clear segments: {}", e))?;
-        {
-            let mut insert = tx
-                .prepare(
-                    "INSERT INTO transcription_segments (transcription_id, start_ms, end_ms, text) VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(|e| format!("Failed to prepare segment insert: {}", e))?;
-            for s in segments {
-                insert
-                    .execute(params![id, s.start_ms, s.end_ms, s.text])
-                    .map_err(|e| format!("Failed to save segment: {}", e))?;
-            }
-        }
+        replace_segments(&tx, id, segments)?;
         tx.commit()
             .map_err(|e| format!("Failed to commit transcription: {}", e))
     }
@@ -495,6 +479,29 @@ impl Store {
             .map_err(|e| format!("Failed to write setting '{}': {}", key, e))?;
         Ok(())
     }
+}
+
+fn replace_segments(
+    tx: &rusqlite::Transaction,
+    transcription_id: i64,
+    segments: &[Segment],
+) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM transcription_segments WHERE transcription_id = ?1",
+        params![transcription_id],
+    )
+    .map_err(|e| format!("Failed to clear segments: {}", e))?;
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO transcription_segments (transcription_id, start_ms, end_ms, text) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| format!("Failed to prepare segment insert: {}", e))?;
+    for s in segments {
+        insert
+            .execute(params![transcription_id, s.start_ms, s.end_ms, s.text])
+            .map_err(|e| format!("Failed to save segment: {}", e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1144,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_with_segments_on_missing_id_errors_and_writes_nothing() {
+    fn complete_with_segments_rejects_an_unknown_transcription() {
         let (store, _temp_file) = create_temp_store();
 
         let result = store.complete_with_segments(999, "x", 1.0, &[seg(0, 1000, "x")]);
