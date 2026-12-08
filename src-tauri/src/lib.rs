@@ -9,11 +9,13 @@ mod transcribe;
 mod vad;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{Emitter, Manager, State};
 
-use global_dictation::controller::{self, GlobalDictationHandle, GlobalDictationStatus};
+use global_dictation::controller::{self, GlobalDictationState, GlobalDictationStatus, Trigger};
+use global_dictation::shared_transcriber::{app_acquire, global_acquire, Acquire, Probe};
 
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, Store, Transcription};
@@ -39,7 +41,10 @@ pub struct AppState {
     transcriber: Mutex<Option<Transcriber>>,
     data_dir: PathBuf,
     current_job: Mutex<Option<TranscriptionJob>>,
-    global_dictation: Mutex<Option<GlobalDictationHandle>>,
+    global_dictation: GlobalDictationState,
+    /// Set while global dictation has the transcriber out of the slot or is
+    /// loading it, so app paths wait instead of loading a second model.
+    global_holds_transcriber: AtomicBool,
 }
 
 #[tauri::command]
@@ -239,7 +244,6 @@ async fn transcribe_pending_recording(
 
     let store_for_worker = state.store.clone();
     let app = app_handle.clone();
-    let transcriber_taken = state.transcriber.lock().map_err(|e| e.to_string())?.take();
     let model_path = crate::model::model_path(&state.data_dir);
     let language_owned = language.clone();
     let job_id = id;
@@ -247,24 +251,21 @@ async fn transcribe_pending_recording(
     let initial_prompt = glossary_prompt(&state.store);
 
     std::thread::spawn(move || {
-        let transcriber = match transcriber_taken {
-            Some(t) => t,
-            None => match Transcriber::new(&model_path) {
-                Ok(t) => t,
-                Err(e) => {
-                    if let Some(s) = app.try_state::<AppState>() {
-                        let _ = s.current_job.lock().map(|mut g| *g = None);
-                    }
-                    let _ = app.emit(
-                        "transcription://error",
-                        ErrorPayload {
-                            id: job_id,
-                            error: e,
-                        },
-                    );
-                    return;
+        let transcriber = match take_or_load_for_worker(&app, &model_path) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(s) = app.try_state::<AppState>() {
+                    let _ = s.current_job.lock().map(|mut g| *g = None);
                 }
-            },
+                let _ = app.emit(
+                    "transcription://error",
+                    ErrorPayload {
+                        id: job_id,
+                        error: e,
+                    },
+                );
+                return;
+            }
         };
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -436,7 +437,7 @@ async fn start_dictation(
     let final_audio_out = session.final_audio();
 
     let model_path = model::model_path(&state.data_dir);
-    let cached = state.transcriber.lock().map_err(|e| e.to_string())?.take();
+    let cached = take_cached_transcriber(&state).await?;
 
     let transcriber = get_or_create_transcriber(cached, &model_path)?;
 
@@ -644,20 +645,16 @@ async fn stop_dictation(
 
     let store_for_worker = state.store.clone();
     let app = app_handle.clone();
-    let transcriber_taken = state.transcriber.lock().map_err(|e| e.to_string())?.take();
     let model_path = crate::model::model_path(&state.data_dir);
     let initial_prompt = glossary_prompt(&state.store);
 
     std::thread::spawn(move || {
-        let transcriber = match transcriber_taken {
-            Some(t) => t,
-            None => match Transcriber::new(&model_path) {
-                Ok(t) => t,
-                Err(e) => {
-                    clear_current_job_and_emit_error(&app, job_id, e);
-                    return;
-                }
-            },
+        let transcriber = match take_or_load_for_worker(&app, &model_path) {
+            Ok(t) => t,
+            Err(e) => {
+                clear_current_job_and_emit_error(&app, job_id, e);
+                return;
+            }
         };
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -729,14 +726,14 @@ async fn download_whisper_model(
 const TRANSCRIBER_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 const TRANSCRIBER_MAX_POLLS: u32 = 10 * 60 * 5; // 10 minutes at 200 ms
 
-/// A job or a live dictation holds the transcriber outside the slot.
-fn transcriber_in_use(state: &AppState) -> bool {
-    let job_running = state.current_job.lock().is_ok_and(|job| job.is_some());
-    let dictating = state
-        .dictation
-        .lock()
-        .is_ok_and(|d| d.as_ref().is_some_and(|d| d.is_running()));
-    job_running || dictating
+/// `try_lock` probe: never blocks, so it is safe while holding the
+/// transcriber slot. `None` means another thread holds the lock.
+fn probe<T>(lock: &Mutex<T>, running: impl Fn(&T) -> bool) -> Probe {
+    match lock.try_lock() {
+        Ok(guard) => Some(running(&guard)),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(running(&poisoned.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Global dictation must never start a silent download from a hotkey.
@@ -747,17 +744,99 @@ fn load_downloaded_model(data_dir: &std::path::Path) -> Result<Transcriber, Stri
     Transcriber::new(&model::model_path(data_dir))
 }
 
-/// Takes the cached transcriber, or loads it when nobody holds it. The slot
-/// lock stays held while loading so two loads never race.
-fn try_take_transcriber(state: &AppState) -> Result<Option<Transcriber>, String> {
+enum Claimed {
+    Cached(Transcriber),
+    Load,
+}
+
+/// Claims the transcriber for global dictation. The claim flag is set under
+/// the slot lock, so app paths wait instead of loading a second model while
+/// the model is out or being loaded outside the lock.
+fn try_claim_for_global(state: &AppState) -> Result<Option<Claimed>, String> {
     let mut slot = state.transcriber.lock().map_err(|e| e.to_string())?;
-    if let Some(transcriber) = slot.take() {
-        return Ok(Some(transcriber));
-    }
-    if transcriber_in_use(state) {
+    let decision = global_acquire(
+        slot.is_some(),
+        state.global_holds_transcriber.load(Ordering::SeqCst),
+        probe(&state.current_job, Option::is_some),
+        probe(&state.dictation, |d| {
+            d.as_ref().is_some_and(|d| d.is_running())
+        }),
+    );
+    if decision == Acquire::Wait {
         return Ok(None);
     }
-    load_downloaded_model(&state.data_dir).map(Some)
+    state.global_holds_transcriber.store(true, Ordering::SeqCst);
+    Ok(Some(match slot.take() {
+        Some(transcriber) => Claimed::Cached(transcriber),
+        None => Claimed::Load,
+    }))
+}
+
+fn release_global_claim(state: &AppState, transcriber: Option<Transcriber>) {
+    let mut slot = state
+        .transcriber
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(transcriber) = transcriber {
+        *slot = Some(transcriber);
+    }
+    state
+        .global_holds_transcriber
+        .store(false, Ordering::SeqCst);
+}
+
+fn take_for_global(state: &AppState) -> Result<Transcriber, String> {
+    let claimed = controller::poll_until(
+        TRANSCRIBER_MAX_POLLS,
+        || try_claim_for_global(state),
+        || std::thread::sleep(TRANSCRIBER_POLL),
+    )?;
+    match claimed {
+        Claimed::Cached(transcriber) => Ok(transcriber),
+        Claimed::Load => load_downloaded_model(&state.data_dir)
+            .inspect_err(|_| release_global_claim(state, None)),
+    }
+}
+
+/// For app paths: `Some(slot content)` to take it (`None` inside means load
+/// their own), or `None` while global dictation has it out.
+fn try_take_for_app(state: &AppState) -> Result<Option<Option<Transcriber>>, String> {
+    let mut slot = state.transcriber.lock().map_err(|e| e.to_string())?;
+    let global_holds = state.global_holds_transcriber.load(Ordering::SeqCst);
+    Ok(match app_acquire(slot.is_some(), global_holds) {
+        Acquire::Take => Some(slot.take()),
+        Acquire::Load => Some(None),
+        Acquire::Wait => None,
+    })
+}
+
+const WAIT_FOR_GLOBAL: &str = "Timed out waiting for global dictation to release the transcriber";
+
+async fn take_cached_transcriber(state: &AppState) -> Result<Option<Transcriber>, String> {
+    for _ in 0..TRANSCRIBER_MAX_POLLS {
+        if let Some(cached) = try_take_for_app(state)? {
+            return Ok(cached);
+        }
+        tokio::time::sleep(TRANSCRIBER_POLL).await;
+    }
+    Err(WAIT_FOR_GLOBAL.to_string())
+}
+
+/// Worker-thread variant: blocking waits are fine off the async runtime.
+fn take_or_load_for_worker(
+    app: &tauri::AppHandle,
+    model_path: &std::path::Path,
+) -> Result<Transcriber, String> {
+    let cached = match app.try_state::<AppState>() {
+        Some(state) => controller::poll_until(
+            TRANSCRIBER_MAX_POLLS,
+            || try_take_for_app(&state),
+            || std::thread::sleep(TRANSCRIBER_POLL),
+        )
+        .map_err(|_| WAIT_FOR_GLOBAL.to_string())?,
+        None => None,
+    };
+    get_or_create_transcriber(cached, model_path)
 }
 
 fn transcribe_for_global(
@@ -768,16 +847,12 @@ fn transcribe_for_global(
     use std::panic::AssertUnwindSafe;
 
     let state = app.state::<AppState>();
-    let transcriber = controller::poll_until(
-        TRANSCRIBER_MAX_POLLS,
-        || try_take_transcriber(&state),
-        || std::thread::sleep(TRANSCRIBER_POLL),
-    )?;
+    let transcriber = take_for_global(&state)?;
     let prompt = glossary_prompt(&state.store);
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         transcriber.transcribe_samples(samples, language, prompt.as_deref())
     }));
-    let _ = state.transcriber.lock().map(|mut g| *g = Some(transcriber));
+    release_global_claim(&state, Some(transcriber));
     match result {
         Ok(text) => text.map(|t| postprocess::normalize(&t)),
         Err(_panic) => Err("Transcription worker panicked".to_string()),
@@ -792,15 +867,17 @@ fn preload_transcriber(app: &tauri::AppHandle) {
         if !model::model_exists(&state.data_dir) {
             return;
         }
-        let Ok(mut slot) = state.transcriber.lock() else {
-            return;
-        };
-        if slot.is_some() || transcriber_in_use(&state) {
-            return;
-        }
-        match load_downloaded_model(&state.data_dir) {
-            Ok(transcriber) => *slot = Some(transcriber),
-            Err(e) => eprintln!("[martin] global dictation: preload failed: {e}"),
+        match try_claim_for_global(&state) {
+            Ok(Some(Claimed::Load)) => {
+                let loaded = load_downloaded_model(&state.data_dir)
+                    .inspect_err(|e| eprintln!("[martin] global dictation: preload failed: {e}"))
+                    .ok();
+                release_global_claim(&state, loaded);
+            }
+            Ok(Some(Claimed::Cached(transcriber))) => {
+                release_global_claim(&state, Some(transcriber))
+            }
+            Ok(None) | Err(_) => {}
         }
     });
 }
@@ -808,36 +885,49 @@ fn preload_transcriber(app: &tauri::AppHandle) {
 async fn enable_global_dictation(
     app: tauri::AppHandle,
     language: String,
+    trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
-    preload_transcriber(&app);
     let transcribe = {
         let app = app.clone();
         let language = language.clone();
         Box::new(move |samples: &[f32]| transcribe_for_global(&app, samples, &language))
     };
-    controller::enable(&app, &language, transcribe).await
+    let status = controller::enable(&app, &language, transcribe, trigger).await?;
+    if status.enabled {
+        preload_transcriber(&app);
+    }
+    Ok(status)
 }
 
+/// Retries because at login the portal or the session bus may not be up yet.
+/// A failure never rewrites the preference; the status reports the last error.
 async fn restore_global_dictation(app: tauri::AppHandle) {
     let store = app.state::<AppState>().store.clone();
-    let enabled = controller::read_setting(&store, controller::ENABLED_KEY);
-    if enabled != Ok(Some("true".to_string())) {
-        return;
-    }
-    let language = controller::read_setting(&store, controller::LANGUAGE_KEY)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "pt".to_string());
-    match enable_global_dictation(app.clone(), language).await {
-        Ok(GlobalDictationStatus {
-            error: Some(reason),
-            ..
-        })
-        | Err(reason) => {
-            eprintln!("[martin] global dictation restore: {reason}");
-            controller::notify(&app, &reason);
+    let mut last_error = None;
+    for delay_ms in controller::RESTORE_DELAYS_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        if !controller::restore_wanted(&app) {
+            return;
         }
-        Ok(_) => {}
+        let language = controller::read_setting(&store, controller::LANGUAGE_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "pt".to_string());
+        match enable_global_dictation(app.clone(), language, Trigger::Startup).await {
+            Ok(status) if status.enabled => {
+                if let Some(warning) = status.error {
+                    eprintln!("[martin] global dictation restore: {warning}");
+                    controller::notify(&app, &warning);
+                }
+                return;
+            }
+            Ok(status) => last_error = status.error,
+            Err(e) => last_error = Some(e),
+        }
+        eprintln!("[martin] global dictation restore attempt failed: {last_error:?}");
+    }
+    if let Some(reason) = last_error {
+        controller::notify(&app, &reason);
     }
 }
 
@@ -853,7 +943,7 @@ async fn set_global_dictation(
     language: String,
 ) -> Result<GlobalDictationStatus, String> {
     if enabled {
-        enable_global_dictation(app_handle, language).await
+        enable_global_dictation(app_handle, language, Trigger::User).await
     } else {
         controller::disable(&app_handle, &language).await
     }
@@ -898,7 +988,8 @@ pub fn run() {
                 transcriber: Mutex::new(None),
                 data_dir,
                 current_job: Mutex::new(None),
-                global_dictation: Mutex::new(None),
+                global_dictation: GlobalDictationState::default(),
+                global_holds_transcriber: AtomicBool::new(false),
             });
 
             let handle = app.handle().clone();

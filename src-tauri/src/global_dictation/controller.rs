@@ -22,6 +22,24 @@ const TOKEN_KEY: &str = "global_dictation.remote_desktop_token";
 /// cannot register the shortcut twice.
 static TOGGLE_LOCK: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
+/// Startup retries cover a portal or session bus that is not up yet at login.
+pub const RESTORE_DELAYS_MS: [u64; 5] = [0, 2_000, 4_000, 8_000, 16_000];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    User,
+    Startup,
+}
+
+/// Only the user turns the feature off; a failed startup restore keeps the
+/// preference so the next login tries again.
+pub fn enabled_value_after_failure(trigger: Trigger) -> Option<&'static str> {
+    match trigger {
+        Trigger::User => Some("false"),
+        Trigger::Startup => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GlobalDictationStatus {
     pub enabled: bool,
@@ -91,21 +109,55 @@ impl GlobalDictationHandle {
     }
 }
 
-pub fn status(app: &AppHandle) -> GlobalDictationStatus {
-    let state = app.state::<AppState>();
-    let guard = state.global_dictation.lock();
-    match guard.as_ref().map(|slot| slot.as_ref()) {
-        Ok(Some(handle)) => handle.status(),
-        _ => global_status_from(false, None, None),
+/// Lives in `AppState`. `last_error` keeps the reason a startup restore
+/// failed, so the UI can show it while the preference stays on.
+#[derive(Default)]
+pub struct GlobalDictationState {
+    handle: Mutex<Option<GlobalDictationHandle>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl GlobalDictationState {
+    fn set_last_error(&self, error: Option<String>) {
+        if let Ok(mut last) = self.last_error.lock() {
+            *last = error;
+        }
     }
+
+    fn is_running(&self) -> bool {
+        self.handle.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    fn stop(&self) {
+        let handle = self.handle.lock().ok().and_then(|mut slot| slot.take());
+        drop(handle);
+    }
+}
+
+pub fn status(app: &AppHandle) -> GlobalDictationStatus {
+    let state = &app.state::<AppState>().global_dictation;
+    if let Ok(Some(handle)) = state.handle.lock().as_deref() {
+        return handle.status();
+    }
+    let last_error = state.last_error.lock().ok().and_then(|e| e.clone());
+    global_status_from(false, None, last_error)
+}
+
+/// A startup retry is pointless once the user turned the feature off or
+/// already turned it on.
+pub fn restore_wanted(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let enabled = read_setting(&state.store, ENABLED_KEY);
+    enabled == Ok(Some("true".to_string())) && !state.global_dictation.is_running()
 }
 
 pub async fn disable(app: &AppHandle, language: &str) -> Result<GlobalDictationStatus, String> {
     let _toggle = TOGGLE_LOCK.lock().await;
-    stop(app);
-    let store = app.state::<AppState>().store.clone();
-    write_setting(&store, LANGUAGE_KEY, language)?;
-    write_setting(&store, ENABLED_KEY, "false")?;
+    let state = app.state::<AppState>();
+    state.global_dictation.stop();
+    state.global_dictation.set_last_error(None);
+    write_setting(&state.store, LANGUAGE_KEY, language)?;
+    write_setting(&state.store, ENABLED_KEY, "false")?;
     Ok(global_status_from(false, None, None))
 }
 
@@ -116,34 +168,37 @@ pub async fn enable(
     app: &AppHandle,
     language: &str,
     transcribe: Transcribe,
+    trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
     let _toggle = TOGGLE_LOCK.lock().await;
-    stop(app);
+    if trigger == Trigger::Startup && !restore_wanted(app) {
+        return Ok(status(app));
+    }
+    app.state::<AppState>().global_dictation.stop();
     let store = app.state::<AppState>().store.clone();
     write_setting(&store, LANGUAGE_KEY, language)?;
-    match start(app, &store, language, transcribe).await {
+    let started = start(app, &store, language, transcribe).await;
+    let state = app.state::<AppState>();
+    match started {
         Ok(handle) => {
             let status = handle.status();
-            let state = app.state::<AppState>();
-            *state.global_dictation.lock().map_err(|e| e.to_string())? = Some(handle);
+            *state
+                .global_dictation
+                .handle
+                .lock()
+                .map_err(|e| e.to_string())? = Some(handle);
+            state.global_dictation.set_last_error(None);
             write_setting(&store, ENABLED_KEY, "true")?;
             Ok(status)
         }
         Err(reason) => {
-            write_setting(&store, ENABLED_KEY, "false")?;
+            if let Some(value) = enabled_value_after_failure(trigger) {
+                write_setting(&store, ENABLED_KEY, value)?;
+            }
+            state.global_dictation.set_last_error(Some(reason.clone()));
             Ok(global_status_from(false, None, Some(reason)))
         }
     }
-}
-
-fn stop(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let handle = state
-        .global_dictation
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    drop(handle);
 }
 
 async fn start(
@@ -384,5 +439,19 @@ mod tests {
             copied_only_message("en", "denied"),
             "Text copied. Paste it with Ctrl+V. (denied)"
         );
+    }
+
+    #[test]
+    fn startup_restore_retries_five_times_over_about_thirty_seconds() {
+        assert_eq!(RESTORE_DELAYS_MS.len(), 5);
+        assert_eq!(RESTORE_DELAYS_MS[0], 0);
+        assert_eq!(RESTORE_DELAYS_MS.iter().sum::<u64>(), 30_000);
+        assert!(RESTORE_DELAYS_MS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn only_a_user_toggle_persists_disabled_on_failure() {
+        assert_eq!(enabled_value_after_failure(Trigger::User), Some("false"));
+        assert_eq!(enabled_value_after_failure(Trigger::Startup), None);
     }
 }
