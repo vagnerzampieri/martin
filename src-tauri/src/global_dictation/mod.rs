@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 pub mod clipboard;
+pub mod controller;
 #[cfg(target_os = "linux")]
 pub mod desktop_entry;
 pub mod hotkey;

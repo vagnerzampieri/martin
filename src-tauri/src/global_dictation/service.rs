@@ -31,9 +31,11 @@ impl Recorder for MicRecorder {
     }
 }
 
+pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<String, String> + Send>;
+
 pub struct Deps {
     pub recorder: Box<dyn Recorder + Send>,
-    pub transcribe: Box<dyn Fn(&[f32]) -> Result<String, String> + Send>,
+    pub transcribe: Transcribe,
     pub clipboard: Box<dyn Clipboard + Send>,
     pub paste_key: Option<Box<dyn PasteKey + Send>>,
     pub emit: Box<dyn Fn(StatePayload) + Send>,
