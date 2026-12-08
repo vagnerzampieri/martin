@@ -83,10 +83,24 @@ const KEYSYM_SHIFT_L: i32 = 0xffe1;
 #[cfg(target_os = "linux")]
 const KEYSYM_INSERT: i32 = 0xff63;
 
+/// `session` is only `None` while being dropped.
 #[cfg(target_os = "linux")]
 pub struct PortalPasteKey {
     remote_desktop: RemoteDesktop,
-    session: Session<RemoteDesktop>,
+    session: Option<Session<RemoteDesktop>>,
+}
+
+/// ashpd's `Session` has no `Drop`; without an explicit close the
+/// RemoteDesktop session stays open after global dictation is disabled.
+#[cfg(target_os = "linux")]
+impl Drop for PortalPasteKey {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            tauri::async_runtime::spawn(async move {
+                let _ = session.close().await;
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -119,16 +133,20 @@ impl PortalPasteKey {
         Ok((
             Self {
                 remote_desktop,
-                session,
+                session: Some(session),
             },
             token,
         ))
     }
 
     async fn notify(&self, keysym: i32, state: KeyState) -> Result<(), String> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or("remote desktop session closed")?;
         self.remote_desktop
             .notify_keyboard_keysym(
-                &self.session,
+                session,
                 keysym,
                 state,
                 NotifyKeyboardKeysymOptions::default(),
