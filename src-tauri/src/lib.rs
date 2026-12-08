@@ -1,6 +1,7 @@
 mod audio;
 mod db;
 mod dictation;
+mod global_dictation;
 mod model;
 mod postprocess;
 mod summarize;
