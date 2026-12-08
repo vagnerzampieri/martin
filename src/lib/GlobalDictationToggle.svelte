@@ -43,8 +43,12 @@
         unlisten?.();
     });
 
-    async function toggle() {
-        const wanted = !enabled;
+    /** @param {Event & { currentTarget: HTMLInputElement }} e */
+    async function toggle(e) {
+        const input = e.currentTarget;
+        const wanted = input.checked;
+        input.checked = enabled;
+        error = "";
         busy = true;
         try {
             applyStatus(
@@ -53,10 +57,11 @@
                     language: locale,
                 }),
             );
-        } catch (e) {
-            error = String(e);
+        } catch (err) {
+            error = String(err);
         } finally {
             busy = false;
+            input.checked = enabled;
         }
     }
 
@@ -80,7 +85,7 @@
     </label>
     {#if enabled}
         <div class="status state-{phase}" role="status">
-            {t(stateKeys[phase])}{message ? `: ${message}` : ""}
+            {t(stateKeys[phase] ?? stateKeys.idle)}{message ? `: ${message}` : ""}
         </div>
     {/if}
     {#if error}
