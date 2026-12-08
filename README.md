@@ -126,6 +126,8 @@ The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ct
 
 If pasting is not possible, the text is copied to the clipboard and a notification says so.
 
+If you deny **Allow remote interaction**, global dictation stays on but only copies the text, and martin asks for the permission again the next time you turn it on or launch the app.
+
 ### Voice commands (Portuguese)
 
 Speak these phrases mid-dictation to insert punctuation or formatting.
