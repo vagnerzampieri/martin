@@ -57,13 +57,17 @@ use crate::transcribe::whisper::Transcriber;
 /// whether to emit `complete`, `cancelled`, or `error`.
 #[derive(Debug)]
 pub enum FinalizeOutcome {
-    Complete {
-        final_text: String,
-        duration_secs: f64,
-        segments: Vec<Segment>,
-    },
+    Complete(Completion),
     Cancelled,
     Error(String),
+}
+
+/// What a successful finalize run produced, ready to be saved.
+#[derive(Debug)]
+pub struct Completion {
+    pub final_text: String,
+    pub duration_secs: f64,
+    pub segments: Vec<Segment>,
 }
 
 /// Keeps a whisper segment with the same cleanup the final text gets,
@@ -147,11 +151,11 @@ pub fn run_finalize_dictation(
         return if committed_prefix.trim().is_empty() {
             FinalizeOutcome::Cancelled
         } else {
-            FinalizeOutcome::Complete {
+            FinalizeOutcome::Complete(Completion {
                 final_text: committed_prefix,
                 duration_secs,
                 segments: Vec::new(),
-            }
+            })
         };
     }
 
@@ -264,11 +268,11 @@ pub fn run_finalize_dictation(
                 .unwrap_or(committed_prefix);
             let final_text = crate::postprocess::normalize(&raw_final);
             eprintln!("[finalize id={}] complete: {} chars", id, final_text.len());
-            FinalizeOutcome::Complete {
+            FinalizeOutcome::Complete(Completion {
                 final_text,
                 duration_secs,
                 segments: take_segments(&segments),
-            }
+            })
         }
         Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
             eprintln!("[finalize id={}] cancelled", id);
@@ -295,11 +299,11 @@ pub fn run_finalize_dictation(
                     fallback.trim().len()
                 );
                 let final_text = crate::postprocess::normalize(&fallback);
-                FinalizeOutcome::Complete {
+                FinalizeOutcome::Complete(Completion {
                     final_text,
                     duration_secs,
                     segments: take_segments(&segments),
-                }
+                })
             }
         }
     }
@@ -352,6 +356,35 @@ struct CompletePayload {
     transcription: crate::db::store::Transcription,
 }
 
+/// Saves the transcription, and only once it is safely stored releases the
+/// source recording. On failure the WAV and its pending row stay, so the
+/// user can transcribe it again instead of losing the audio.
+fn save_completion(
+    store: &Store,
+    job: &TranscriptionJob,
+    completion: &Completion,
+) -> Result<(), String> {
+    let segments = segments_to_store(&job.kind, &completion.segments);
+    store.complete_with_segments(
+        job.id,
+        &completion.final_text,
+        completion.duration_secs,
+        segments,
+    )?;
+
+    if let JobKind::PendingFile {
+        wav_path,
+        pending_id,
+    } = &job.kind
+    {
+        if let Err(e) = std::fs::remove_file(wav_path) {
+            eprintln!("[finish_job] failed to remove WAV {:?}: {}", wav_path, e);
+        }
+        let _ = store.delete_pending(*pending_id);
+    }
+    Ok(())
+}
+
 /// Apply the terminal effect of a finalize run to the DB and the filesystem,
 /// then emit the matching event. The caller is responsible for clearing
 /// `current_job` from `AppState` BEFORE calling `finish_job` so that any
@@ -365,26 +398,12 @@ pub fn finish_job(
 ) {
     let id = job.id;
     match outcome {
-        FinalizeOutcome::Complete {
-            final_text,
-            duration_secs,
-            segments,
-        } => {
+        FinalizeOutcome::Complete(completion) => {
             if let Ok(s) = store.lock() {
-                let to_store = segments_to_store(&job.kind, &segments);
-                if let Err(e) = s.complete_with_segments(id, &final_text, duration_secs, to_store) {
+                if let Err(e) = save_completion(&s, &job, &completion) {
                     eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
-                }
-
-                if let JobKind::PendingFile {
-                    wav_path,
-                    pending_id,
-                } = &job.kind
-                {
-                    if let Err(e) = std::fs::remove_file(wav_path) {
-                        eprintln!("[finish_job] failed to remove WAV {:?}: {}", wav_path, e);
-                    }
-                    let _ = s.delete_pending(*pending_id);
+                    let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: e });
+                    return;
                 }
 
                 if let Ok(t) = s.get(id) {
@@ -501,5 +520,54 @@ mod tests {
         let segments = [seg("Olá")];
 
         assert!(segments_to_store(&JobKind::Dictation, &segments).is_empty());
+    }
+
+    fn pending_file_job(store: &Store, id: i64) -> (TranscriptionJob, tempfile::TempPath, i64) {
+        let wav = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let pending_id = store.save_pending(wav.to_str().unwrap(), 1.0).unwrap();
+        let job = TranscriptionJob::new(
+            id,
+            JobKind::PendingFile {
+                wav_path: wav.to_path_buf(),
+                pending_id,
+            },
+        );
+        (job, wav, pending_id)
+    }
+
+    fn completion() -> Completion {
+        Completion {
+            final_text: "Olá.".into(),
+            duration_secs: 1.0,
+            segments: vec![seg("Olá.")],
+        }
+    }
+
+    #[test]
+    fn saved_completion_releases_the_pending_recording() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let (job, wav, pending_id) = pending_file_job(&store, id);
+
+        save_completion(&store, &job, &completion()).unwrap();
+
+        assert!(!wav.exists());
+        assert!(store.get_pending(pending_id).is_err());
+        assert_eq!(store.list_segments(id).unwrap(), vec![seg("Olá.")]);
+    }
+
+    #[test]
+    fn failed_save_keeps_the_recording_for_a_retry() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let missing_id = 999;
+        let (job, wav, pending_id) = pending_file_job(&store, missing_id);
+
+        let result = save_completion(&store, &job, &completion());
+
+        assert!(result.is_err());
+        assert!(wav.exists());
+        assert!(store.get_pending(pending_id).is_ok());
     }
 }
