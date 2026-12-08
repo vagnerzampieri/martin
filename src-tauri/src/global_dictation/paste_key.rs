@@ -138,15 +138,28 @@ impl PortalPasteKey {
     }
 }
 
+/// Shift must be released even when Insert fails, or it stays held on the
+/// user's whole desktop session.
+#[cfg(target_os = "linux")]
+async fn shift_insert<F, Fut>(notify: F) -> Result<(), String>
+where
+    F: Fn(i32, KeyState) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    notify(KEYSYM_SHIFT_L, KeyState::Pressed).await?;
+    let pressed = notify(KEYSYM_INSERT, KeyState::Pressed).await;
+    let released = notify(KEYSYM_INSERT, KeyState::Released).await;
+    let shift_released = notify(KEYSYM_SHIFT_L, KeyState::Released).await;
+    pressed.and(released).and(shift_released)
+}
+
 #[cfg(target_os = "linux")]
 impl PasteKey for PortalPasteKey {
+    // `block_on` panics inside a tokio worker, so call `send` from a plain std
+    // thread; `connect` must be awaited on the Tauri async runtime because the
+    // zbus connection is bound to it.
     fn send(&self) -> Result<(), String> {
-        tauri::async_runtime::block_on(async {
-            self.notify(KEYSYM_SHIFT_L, KeyState::Pressed).await?;
-            self.notify(KEYSYM_INSERT, KeyState::Pressed).await?;
-            self.notify(KEYSYM_INSERT, KeyState::Released).await?;
-            self.notify(KEYSYM_SHIFT_L, KeyState::Released).await
-        })
+        tauri::async_runtime::block_on(shift_insert(|keysym, state| self.notify(keysym, state)))
     }
 }
 
@@ -175,6 +188,28 @@ mod tests {
             PasteBackend::Enigo
         );
         assert_eq!(choose_paste_backend("macos", None), PasteBackend::Enigo);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shift_is_released_even_when_insert_fails() {
+        use std::sync::Mutex;
+
+        let calls = Mutex::new(Vec::new());
+        let result = tauri::async_runtime::block_on(shift_insert(|keysym, state| {
+            calls.lock().unwrap().push((keysym, state));
+            let outcome = if keysym == KEYSYM_INSERT {
+                Err("insert failed".to_string())
+            } else {
+                Ok(())
+            };
+            async move { outcome }
+        }));
+
+        assert_eq!(result, Err("insert failed".to_string()));
+        let calls = calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[3], (KEYSYM_SHIFT_L, KeyState::Released));
     }
 
     #[test]
