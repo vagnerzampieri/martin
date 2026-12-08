@@ -25,7 +25,6 @@ impl PushToTalk {
         Self { phase: Phase::Idle }
     }
 
-    #[cfg(test)]
     pub fn phase(&self) -> Phase {
         self.phase
     }

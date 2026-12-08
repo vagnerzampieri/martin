@@ -1,10 +1,15 @@
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use super::clipboard::{deliver, Clipboard, Delivery, PasteKey};
 use super::hotkey::HotkeyEvent;
 use super::mic::MicCapture;
-use super::push_to_talk::{should_transcribe, Action, PushToTalk};
+use super::push_to_talk::{should_transcribe, Action, Phase, PushToTalk};
 use super::StatePayload;
+
+/// A Released event can get lost (portal hiccup, focus change). Past this
+/// hold the capture is treated as released, so the mic never stays open.
+pub const MAX_HOLD_MS: u64 = 300_000;
 
 /// Source of mono 16 kHz samples, started on press and stopped on release.
 pub trait Recorder {
@@ -57,7 +62,7 @@ pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
     let mut ptt = PushToTalk::new();
     let mut pressed_at = 0;
     let mut start_failed = false;
-    while let Ok(event) = rx.recv() {
+    while let Some(event) = next_event(&rx, &deps, recording_since(&ptt, pressed_at)) {
         if start_failed {
             // Auto-repeat keeps sending Pressed while the key is held; don't retry the mic.
             start_failed = event != HotkeyEvent::Released;
@@ -80,6 +85,37 @@ pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
                 ptt.on_transcription_done();
             }
             Action::Ignore => {}
+        }
+    }
+}
+
+fn recording_since(ptt: &PushToTalk, pressed_at: u64) -> Option<u64> {
+    (ptt.phase() == Phase::Recording).then_some(pressed_at)
+}
+
+/// Wakes up while recording so the hold cap is enforced even when no event
+/// arrives; the deps clock decides, so tests control it.
+const HOLD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `None` once the channel closes. While recording, a hold past
+/// `MAX_HOLD_MS` yields a synthetic `Released`.
+fn next_event(
+    rx: &Receiver<HotkeyEvent>,
+    deps: &Deps,
+    recording_since: Option<u64>,
+) -> Option<HotkeyEvent> {
+    let Some(pressed_at) = recording_since else {
+        return rx.recv().ok();
+    };
+    loop {
+        let received = rx.recv_timeout(HOLD_CHECK_INTERVAL);
+        if (deps.now_ms)().saturating_sub(pressed_at) >= MAX_HOLD_MS {
+            return Some(HotkeyEvent::Released);
+        }
+        match received {
+            Ok(event) => return Some(event),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
         }
     }
 }
@@ -393,6 +429,21 @@ mod tests {
         assert_eq!(h.key_sends.load(Ordering::SeqCst), 0);
         assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
         assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hold_without_release_stops_at_the_cap_and_delivers() {
+        let mut h = harness(Setup::default());
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(1);
+        h.clock.fetch_add(MAX_HOLD_MS, Ordering::SeqCst);
+        h.wait_for_states(3);
+        assert_eq!(
+            *h.states.lock().unwrap(),
+            ["recording", "transcribing", "idle"]
+        );
+        assert_eq!(h.clipboard.writes()[0], "olá mundo");
+        h.finish();
     }
 
     #[test]
