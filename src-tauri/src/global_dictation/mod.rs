@@ -7,6 +7,7 @@ pub mod hotkey;
 pub mod mic;
 pub mod paste_key;
 pub mod push_to_talk;
+pub mod service;
 
 pub const STATE_EVENT: &str = "global-dictation://state";
 

@@ -1,0 +1,328 @@
+use std::sync::mpsc::Receiver;
+
+use super::clipboard::{deliver, Clipboard, Delivery, PasteKey};
+use super::hotkey::HotkeyEvent;
+use super::mic::MicCapture;
+use super::push_to_talk::{should_transcribe, Action, PushToTalk};
+use super::StatePayload;
+
+/// Source of mono 16 kHz samples, started on press and stopped on release.
+pub trait Recorder {
+    fn start(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Vec<f32>;
+}
+
+#[derive(Default)]
+pub struct MicRecorder {
+    capture: Option<MicCapture>,
+}
+
+impl Recorder for MicRecorder {
+    fn start(&mut self) -> Result<(), String> {
+        self.capture = Some(MicCapture::start()?);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Vec<f32> {
+        self.capture
+            .take()
+            .map(MicCapture::stop)
+            .unwrap_or_default()
+    }
+}
+
+pub struct Deps {
+    pub recorder: Box<dyn Recorder>,
+    pub transcribe: Box<dyn Fn(&[f32]) -> Result<String, String> + Send>,
+    pub clipboard: Box<dyn Clipboard + Send>,
+    pub paste_key: Option<Box<dyn PasteKey + Send>>,
+    pub emit: Box<dyn Fn(StatePayload) + Send>,
+    pub notify: Box<dyn Fn(&str) + Send>,
+    pub now_ms: Box<dyn Fn() -> u64 + Send>,
+    pub wait: Box<dyn Fn(u64) + Send>,
+}
+
+/// Runs until the hotkey channel closes. Transcription happens on this
+/// thread, so events queued meanwhile are drained and dropped.
+pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
+    let mut ptt = PushToTalk::new();
+    let mut pressed_at = 0;
+    while let Ok(event) = rx.recv() {
+        let action = match event {
+            HotkeyEvent::Pressed => ptt.on_press(),
+            HotkeyEvent::Released => ptt.on_release(),
+        };
+        match action {
+            Action::StartCapture => {
+                pressed_at = (deps.now_ms)();
+                if !start_capture(&mut deps) {
+                    ptt.on_transcription_done();
+                }
+            }
+            Action::StopAndTranscribe => {
+                finish_capture(&mut deps, &rx, pressed_at);
+                ptt.on_transcription_done();
+            }
+            Action::Ignore => {}
+        }
+    }
+}
+
+fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) {
+    let held_ms = (deps.now_ms)().saturating_sub(pressed_at);
+    stop_and_transcribe(deps, held_ms);
+    while rx.try_recv().is_ok() {}
+}
+
+fn emit_state(deps: &Deps, state: &'static str, message: Option<String>) {
+    (deps.emit)(StatePayload { state, message });
+}
+
+fn start_capture(deps: &mut Deps) -> bool {
+    match deps.recorder.start() {
+        Ok(()) => {
+            emit_state(deps, "recording", None);
+            true
+        }
+        Err(message) => {
+            emit_state(deps, "error", Some(message));
+            emit_state(deps, "idle", None);
+            false
+        }
+    }
+}
+
+fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) {
+    let samples = deps.recorder.stop();
+    if !should_transcribe(held_ms, &samples) {
+        emit_state(deps, "idle", None);
+        return;
+    }
+    emit_state(deps, "transcribing", None);
+    match (deps.transcribe)(&samples) {
+        Ok(text) => deliver_text(deps, text.trim()),
+        Err(message) => emit_state(deps, "error", Some(message)),
+    }
+    emit_state(deps, "idle", None);
+}
+
+fn deliver_text(deps: &mut Deps, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let key = deps.paste_key.as_deref().map(|k| k as &dyn PasteKey);
+    match deliver(text, &mut *deps.clipboard, key, &*deps.wait) {
+        Ok(Delivery::Pasted) => {}
+        Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),
+        Err(message) => emit_state(deps, "error", Some(message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::{Arc, Mutex};
+
+    use super::super::clipboard::fakes::{FakeClipboard, FakeKey};
+    use super::*;
+
+    struct FakeRecorder {
+        starts: Arc<AtomicUsize>,
+        fail_first: bool,
+    }
+
+    impl Recorder for FakeRecorder {
+        fn start(&mut self) -> Result<(), String> {
+            let n = self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first && n == 0 {
+                return Err("no mic".to_string());
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Vec<f32> {
+            vec![0.5; 16000]
+        }
+    }
+
+    /// `Deps` is not `Send` in production (the mic stream must stay on the
+    /// service thread). In tests the recorder is a plain fake.
+    struct SendDeps(Deps);
+    // SAFETY: the only non-Send field is the boxed recorder, always a FakeRecorder here.
+    unsafe impl Send for SendDeps {}
+
+    struct Harness {
+        tx: Option<Sender<HotkeyEvent>>,
+        service: Option<std::thread::JoinHandle<()>>,
+        starts: Arc<AtomicUsize>,
+        transcribes: Arc<AtomicUsize>,
+        notifies: Arc<AtomicUsize>,
+        states: Arc<Mutex<Vec<&'static str>>>,
+        clock: Arc<AtomicU64>,
+        clipboard: FakeClipboard,
+    }
+
+    fn harness(
+        text: &'static str,
+        key_fail: Option<&str>,
+        fail_first_start: bool,
+        on_transcribe: impl Fn() + Send + 'static,
+    ) -> Harness {
+        let (tx, rx) = channel();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let transcribes = Arc::new(AtomicUsize::new(0));
+        let notifies = Arc::new(AtomicUsize::new(0));
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(AtomicU64::new(0));
+        let clipboard = FakeClipboard::default();
+        let deps = Deps {
+            recorder: Box::new(FakeRecorder {
+                starts: starts.clone(),
+                fail_first: fail_first_start,
+            }),
+            transcribe: {
+                let n = transcribes.clone();
+                Box::new(move |_| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    on_transcribe();
+                    Ok(text.to_string())
+                })
+            },
+            clipboard: Box::new(clipboard.clone()),
+            paste_key: Some(Box::new(FakeKey {
+                fail: key_fail.map(String::from),
+            })),
+            emit: {
+                let s = states.clone();
+                Box::new(move |p| s.lock().unwrap().push(p.state))
+            },
+            notify: {
+                let n = notifies.clone();
+                Box::new(move |_| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                })
+            },
+            now_ms: {
+                let c = clock.clone();
+                Box::new(move || c.load(Ordering::SeqCst))
+            },
+            wait: Box::new(|_| {}),
+        };
+        let deps = SendDeps(deps);
+        let service = Some(std::thread::spawn(move || {
+            let deps = deps;
+            run(rx, deps.0)
+        }));
+        Harness {
+            tx: Some(tx),
+            service,
+            starts,
+            transcribes,
+            notifies,
+            states,
+            clock,
+            clipboard,
+        }
+    }
+
+    impl Harness {
+        fn send(&self, event: HotkeyEvent) {
+            self.tx.as_ref().unwrap().send(event).unwrap();
+        }
+
+        fn wait_for_states(&self, count: usize) {
+            while self.states.lock().unwrap().len() < count {
+                std::thread::yield_now();
+            }
+        }
+
+        /// Pressed (with key auto-repeat), held for `hold_ms`, then released.
+        /// Waits for the service to react to the press so the fake clock
+        /// advances between press and release.
+        fn press_hold_release(&self, hold_ms: u64) {
+            let before = self.states.lock().unwrap().len();
+            self.send(HotkeyEvent::Pressed);
+            for _ in 0..40 {
+                self.send(HotkeyEvent::Pressed);
+            }
+            self.wait_for_states(before + 1);
+            self.clock.fetch_add(hold_ms, Ordering::SeqCst);
+            self.send(HotkeyEvent::Released);
+        }
+
+        fn finish(&mut self) {
+            self.tx.take();
+            self.service.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn press_hold_release_pastes_once() {
+        let mut h = harness("olá mundo", None, false, || {});
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 1);
+        assert_eq!(h.clipboard.writes()[0], "olá mundo");
+        assert_eq!(
+            *h.states.lock().unwrap(),
+            ["recording", "transcribing", "idle"]
+        );
+    }
+
+    #[test]
+    fn short_tap_does_not_transcribe() {
+        let mut h = harness("olá mundo", None, false, || {});
+        h.press_hold_release(100);
+        h.finish();
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 0);
+        assert_eq!(h.states.lock().unwrap().last(), Some(&"idle"));
+    }
+
+    #[test]
+    fn events_during_transcription_are_ignored() {
+        let late: Arc<Mutex<Option<Sender<HotkeyEvent>>>> = Arc::new(Mutex::new(None));
+        let hook = late.clone();
+        let mut h = harness("olá mundo", None, false, move || {
+            // Taking the sender drops it, so the channel can close afterwards.
+            if let Some(tx) = hook.lock().unwrap().take() {
+                tx.send(HotkeyEvent::Pressed).unwrap();
+                tx.send(HotkeyEvent::Released).unwrap();
+            }
+        });
+        *late.lock().unwrap() = h.tx.clone();
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(h.clipboard.writes().len(), 1);
+    }
+
+    #[test]
+    fn empty_transcription_is_not_delivered() {
+        let mut h = harness("  ", None, false, || {});
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 1);
+        assert!(h.clipboard.writes().is_empty());
+    }
+
+    #[test]
+    fn copied_only_triggers_notification() {
+        let mut h = harness("olá mundo", Some("denied"), false, || {});
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recorder_start_error_emits_error_and_recovers() {
+        let mut h = harness("olá mundo", None, true, || {});
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(2);
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(h.states.lock().unwrap()[..2], ["error", "idle"]);
+        assert_eq!(h.clipboard.writes()[0], "olá mundo");
+    }
+}
