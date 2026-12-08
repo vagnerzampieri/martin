@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
@@ -67,6 +67,14 @@ impl Store {
             );",
         )
         .map_err(|e| format!("Failed to create glossary_terms table: {}", e))?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("Failed to create settings table: {}", e))?;
 
         // Migration: add `status` column if missing. Idempotent — older databases
         // (created before this column existed) gain it on next launch with
@@ -377,6 +385,28 @@ impl Store {
         if affected == 0 {
             return Err(format!("Term '{}' not found", term));
         }
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read setting '{}': {}", key, e))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| format!("Failed to write setting '{}': {}", key, e))?;
         Ok(())
     }
 }
@@ -933,5 +963,46 @@ mod tests {
     fn remove_glossary_term_errors_when_missing() {
         let (store, _temp_file) = create_temp_store();
         assert!(store.remove_glossary_term("ghost").is_err());
+    }
+
+    // --- settings tests ---
+
+    #[test]
+    fn get_setting_returns_none_when_missing() {
+        let (store, _temp_file) = create_temp_store();
+        assert_eq!(store.get_setting("x").unwrap(), None);
+    }
+
+    #[test]
+    fn set_setting_then_get_returns_value() {
+        let (store, _temp_file) = create_temp_store();
+        store
+            .set_setting("global_dictation.enabled", "true")
+            .unwrap();
+        assert_eq!(
+            store.get_setting("global_dictation.enabled").unwrap(),
+            Some("true".into())
+        );
+    }
+
+    #[test]
+    fn set_setting_overwrites_existing_value() {
+        let (store, _temp_file) = create_temp_store();
+        store.set_setting("k", "a").unwrap();
+        store.set_setting("k", "b").unwrap();
+        assert_eq!(store.get_setting("k").unwrap(), Some("b".into()));
+    }
+
+    #[test]
+    fn settings_survive_reopen() {
+        let temp_file = NamedTempFile::new().expect("temp file");
+        let path = temp_file.path().to_path_buf();
+
+        let store = Store::new(&path).expect("first open");
+        store.set_setting("k", "v").unwrap();
+        drop(store);
+
+        let store = Store::new(&path).expect("second open");
+        assert_eq!(store.get_setting("k").unwrap(), Some("v".into()));
     }
 }
