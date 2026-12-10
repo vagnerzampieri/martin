@@ -1,11 +1,13 @@
 <script>
     import { invoke } from "@tauri-apps/api/core";
-    import { onMount } from "svelte";
+    import { onMount, untrack } from "svelte";
     import { t } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
     import ExportMenu from "./ExportMenu.svelte";
+    import { queryWords, splitSnippet } from "./highlight.js";
+    import { keepLatest } from "./keepLatest.js";
 
-    let { onSelect } = $props();
+    let { onSelect, initialQuery = "" } = $props();
 
     /** @type {Array<{id: number, title: string, text: string, language: string, duration_secs: number, created_at: string, summary?: string, status: string, has_segments: boolean}>} */
     let transcriptions = $state([]);
@@ -14,6 +16,46 @@
     let claudeAvailable = $state(false);
     /** @type {number | null} */
     let summarizingId = $state(null);
+
+    // The box starts from the query the page kept; after that it is ours.
+    let query = $state(untrack(() => initialQuery));
+    /** @type {Array<{transcription: typeof transcriptions[number], snippet: string}> | null} */
+    let hits = $state(null);
+    let searchFailure = $state("");
+    let searching = $derived(queryWords(query).length > 0);
+
+    const searchTranscriptions = keepLatest((/** @type {string} */ q) =>
+        invoke("search_transcriptions", { query: q })
+    );
+
+    $effect(() => {
+        const q = query;
+        if (queryWords(q).length === 0) {
+            searchTranscriptions.cancel();
+            hits = null;
+            searchFailure = "";
+            return;
+        }
+        const timer = setTimeout(() => runSearch(q), 200);
+        return () => clearTimeout(timer);
+    });
+
+    /** @param {string} q */
+    async function runSearch(q) {
+        try {
+            const result = await searchTranscriptions(q);
+            if (!result.current) return;
+            hits = /** @type {any} */ (result.value);
+            searchFailure = "";
+        } catch (e) {
+            searchFailure = `${t("searchError")}: ${e}`;
+        }
+    }
+
+    /** @param {KeyboardEvent} e */
+    function clearOnEscape(e) {
+        if (e.key === "Escape") query = "";
+    }
 
     onMount(async () => {
         try {
@@ -61,11 +103,38 @@
 <div class="history">
     <h2>{t("history")}</h2>
 
+    <input
+        class="search"
+        type="search"
+        bind:value={query}
+        placeholder={t("searchPlaceholder")}
+        onkeydown={clearOnEscape}
+    />
+
     {#if error}
         <div class="error">{error}</div>
     {/if}
+    {#if searchFailure}
+        <div class="error">{searchFailure}</div>
+    {/if}
 
-    {#if loading}
+    {#if searching && hits !== null}
+        {#if hits.length === 0}
+            <p class="muted">{t("noSearchResults")}</p>
+        {:else}
+            <ul>
+                {#each hits as hit (hit.transcription.id)}
+                    <li>
+                        <button class="item result" onclick={() => onSelect?.(hit.transcription, query)}>
+                            <span class="title">{hit.transcription.title}</span>
+                            <span class="meta">{formatDate(hit.transcription.created_at)}</span>
+                            <span class="snippet">{#each splitSnippet(hit.snippet) as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
+                        </button>
+                    </li>
+                {/each}
+            </ul>
+        {/if}
+    {:else if loading}
         <p class="muted">{t("loading")}</p>
     {:else if transcriptions.length === 0}
         <p class="muted">{t("noTranscriptions")}</p>
@@ -115,6 +184,26 @@
 
     h2 {
         margin-bottom: 16px;
+    }
+
+    .search {
+        width: 100%;
+        margin-bottom: 16px;
+    }
+
+    .result {
+        border-radius: var(--radius);
+    }
+
+    .snippet {
+        font-size: 0.85rem;
+        color: var(--text-muted);
+    }
+
+    mark {
+        background: rgba(255, 193, 7, 0.35);
+        color: var(--text);
+        border-radius: 2px;
     }
 
     .muted {
