@@ -548,7 +548,7 @@ fn ensure_search_index(conn: &Connection) -> Result<(), String> {
 /// prefix, so results keep up while the user is still typing it.
 pub fn fts_query(input: &str) -> Option<String> {
     let words: Vec<String> = input
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !(c.is_alphanumeric() || is_combining_accent(c)))
         .filter(|w| !w.is_empty())
         .map(|w| format!("\"{}\"", w))
         .collect();
@@ -556,6 +556,12 @@ pub fn fts_query(input: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}*", words.join(" ")))
+}
+
+/// Text pasted from PDFs can carry accents as separate combining marks
+/// (`a` + U+0303 instead of `ã`); they belong to the word, as in unicode61.
+fn is_combining_accent(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
 }
 
 fn transcription_from_row(row: &rusqlite::Row) -> rusqlite::Result<Transcription> {
@@ -1513,5 +1519,20 @@ mod tests {
 
         let store = Store::new(&path).expect("second open");
         assert_eq!(hit_ids(&store, "antigo"), vec![1]);
+    }
+
+    #[test]
+    fn fts_query_keeps_decomposed_accents_inside_the_word() {
+        assert_eq!(
+            fts_query("reunia\u{303}o").as_deref(),
+            Some("\"reunia\u{303}o\"*")
+        );
+    }
+
+    #[test]
+    fn search_finds_text_with_a_decomposed_accent_query() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("T", "a reunião de pauta", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "reunia\u{303}o de"), vec![id]);
     }
 }
