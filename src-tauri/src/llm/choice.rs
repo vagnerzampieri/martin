@@ -1,5 +1,7 @@
+use serde::Serialize;
+
 use crate::db::store::Store;
-use crate::llm::LlmBackend;
+use crate::llm::{claude_cli, ollama, LlmBackend};
 
 pub const BACKEND_KEY: &str = "ai_backend";
 pub const OLLAMA_MODEL_KEY: &str = "ollama_model";
@@ -113,6 +115,44 @@ pub fn save(store: &Store, backend: &str, ollama_model: Option<&str>) -> Result<
         store.set_setting(OLLAMA_MODEL_KEY, model)?;
     }
     store.set_setting(BACKEND_KEY, backend)
+}
+
+/// What the AI settings and the summary buttons need to know.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct AiStatus {
+    pub claude_available: bool,
+    pub ollama_running: bool,
+    pub ollama_models: Vec<String>,
+    pub backend: Option<String>,
+    pub ollama_model: Option<String>,
+    pub resolution: &'static str,
+    pub reason: Option<&'static str>,
+}
+
+pub fn status(choice: &Choice, available: &Availability) -> AiStatus {
+    let (resolution, reason) = match resolve(choice, available) {
+        Resolution::Ready(_) => ("ready", None),
+        Resolution::NeedsChoice => ("needs_choice", None),
+        Resolution::Unavailable(reason) => ("unavailable", Some(reason.code())),
+    };
+    AiStatus {
+        claude_available: available.claude,
+        ollama_running: available.ollama_models.is_some(),
+        ollama_models: available.ollama_models.clone().unwrap_or_default(),
+        backend: choice.backend.clone(),
+        ollama_model: choice.ollama_model.clone(),
+        resolution,
+        reason,
+    }
+}
+
+/// Looks for both backends. Blocking (PATH scan and a localhost request):
+/// call it off the async runtime.
+pub fn detect() -> Availability {
+    Availability {
+        claude: claude_cli::is_available(),
+        ollama_models: ollama::list_models(ollama::DEFAULT_BASE),
+    }
 }
 
 #[cfg(test)]
@@ -274,5 +314,41 @@ mod tests {
         let (_dir, store) = store();
         assert!(save(&store, "ollama", None).is_err());
         assert_eq!(load(&store).unwrap(), Choice::default());
+    }
+
+    fn status_of(choice: Choice, available: Availability) -> AiStatus {
+        status(&choice, &available)
+    }
+
+    #[test]
+    fn status_ready_has_no_reason() {
+        assert_eq!(
+            status_of(chose(Some("claude"), None), avail(true, Some(&["m"]))),
+            AiStatus {
+                claude_available: true,
+                ollama_running: true,
+                ollama_models: vec!["m".to_string()],
+                backend: Some("claude".to_string()),
+                ollama_model: None,
+                resolution: "ready",
+                reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn status_unavailable_carries_code() {
+        let s = status_of(chose(None, None), avail(false, None));
+        assert_eq!(s.resolution, "unavailable");
+        assert_eq!(s.reason, Some("no_backend"));
+        assert!(!s.ollama_running);
+        assert!(s.ollama_models.is_empty());
+    }
+
+    #[test]
+    fn status_needs_choice() {
+        let s = status_of(chose(None, None), avail(true, Some(&["a"])));
+        assert_eq!(s.resolution, "needs_choice");
+        assert_eq!(s.reason, None);
     }
 }
