@@ -13,9 +13,11 @@
     import { initFinalizeListeners } from "../lib/finalizeProgress.js";
     import { recordingState } from "../lib/recordingState.js";
     import Glossary from "../lib/Glossary.svelte";
+    import AiSettings from "../lib/AiSettings.svelte";
 
     let currentView = $state("recorder");
     let showGlossary = $state(false);
+    let showAiSettings = $state(false);
     /** @type {object | null} */
     let selectedTranscription = $state(null);
     // Kept while a search result is open, so Back returns to the same results.
@@ -104,6 +106,9 @@
     {#if showGlossary}
         <Glossary onClose={() => (showGlossary = false)} />
     {/if}
+    {#if showAiSettings}
+        <AiSettings onClose={() => (showAiSettings = false)} />
+    {/if}
     {#if cpuError}
         <div class="cpu-error" role="alert">
             {t("cpuUnsupported")} ({cpuError})
@@ -138,6 +143,9 @@
             </button>
             <button onclick={() => (showGlossary = true)}>
                 {t("glossary")}
+            </button>
+            <button onclick={() => (showAiSettings = true)}>
+                {t("aiSettings")}
             </button>
         </nav>
     </header>

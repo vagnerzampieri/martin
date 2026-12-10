@@ -6,6 +6,8 @@
     import ExportMenu from "./ExportMenu.svelte";
     import { queryWords, splitSnippet } from "./highlight.js";
     import { keepLatest } from "./keepLatest.js";
+    import { summaryButton, summaryErrorKey } from "./aiStatus.js";
+    import AiSettings from "./AiSettings.svelte";
 
     let { onSelect, initialQuery = "" } = $props();
 
@@ -13,7 +15,10 @@
     let transcriptions = $state([]);
     let loading = $state(true);
     let error = $state("");
-    let claudeAvailable = $state(false);
+    /** @type {any} */
+    let aiStatus = $state(null);
+    let summaryAction = $derived(summaryButton(aiStatus));
+    let showAiSettings = $state(false);
     /** @type {number | null} */
     let summarizingId = $state(null);
 
@@ -72,13 +77,28 @@
         }
         loading = false;
 
-        try {
-            claudeAvailable = await invoke("check_claude_cli");
-        } catch (e) {
-            console.error("Failed to check Claude CLI availability:", e);
-            claudeAvailable = false;
-        }
+        await loadAiStatus();
     });
+
+    async function loadAiStatus() {
+        try {
+            aiStatus = await invoke("ai_status");
+        } catch (e) {
+            console.error("Failed to check the AI backend:", e);
+            aiStatus = null;
+        }
+    }
+
+    function closeAiSettings() {
+        showAiSettings = false;
+        loadAiStatus();
+    }
+
+    /** @param {number} id */
+    function onSummarizeClick(id) {
+        if (summaryAction.action === "choose") showAiSettings = true;
+        else summarize(id);
+    }
 
     /** @param {number} id */
     async function summarize(id) {
@@ -90,7 +110,8 @@
                 item.id === id ? { ...item, summary } : item
             );
         } catch (e) {
-            error = `${t("summarize")}: ${e}`;
+            const key = summaryErrorKey(e);
+            error = `${t("summarize")}: ${key ? t(key) : e}`;
         }
         summarizingId = null;
     }
@@ -106,6 +127,10 @@
     }
 
 </script>
+
+{#if showAiSettings}
+    <AiSettings onClose={closeAiSettings} />
+{/if}
 
 <div class="history">
     <h2>{t("history")}</h2>
@@ -168,9 +193,9 @@
                     {#if !item.summary}
                         <button
                             class="summarize"
-                            disabled={!claudeAvailable || summarizingId === item.id}
-                            title={claudeAvailable ? t("summarize") : t("claudeNotAvailable")}
-                            onclick={(e) => { e.stopPropagation(); summarize(item.id); }}
+                            disabled={summaryAction.action === "disabled" || summarizingId === item.id}
+                            title={summaryAction.reasonKey ? t(summaryAction.reasonKey) : t("summarize")}
+                            onclick={(e) => { e.stopPropagation(); onSummarizeClick(item.id); }}
                         >
                             {summarizingId === item.id ? t("summarizing") : t("summarize")}
                         </button>
