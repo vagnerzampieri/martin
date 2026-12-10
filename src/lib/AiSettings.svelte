@@ -10,6 +10,7 @@
     let status = $state(/** @type {AiStatus | null} */ (null));
     let backend = $state("");
     let model = $state("");
+    let autoTitles = $state(false);
     let error = $state("");
     let saving = $state(false);
 
@@ -22,7 +23,11 @@
     onMount(async () => {
         lastFocused = /** @type {HTMLElement | null} */ (document.activeElement);
         try {
-            const loaded = /** @type {AiStatus} */ (await invoke("ai_status"));
+            const [loaded, auto] = await Promise.all([
+                /** @type {Promise<AiStatus>} */ (invoke("ai_status")),
+                /** @type {Promise<boolean>} */ (invoke("get_auto_titles")),
+            ]);
+            autoTitles = auto;
             status = loaded;
             backend = loaded.backend ?? (loaded.claude_available || !ollamaUsable ? "claude" : "ollama");
             const models = loaded.ollama_models;
@@ -46,6 +51,7 @@
                 backend,
                 ollamaModel: backend === "ollama" ? model : null,
             });
+            await invoke("set_auto_titles", { enabled: autoTitles });
             aiSettingsSaved();
             close();
         } catch (e) {
@@ -101,6 +107,12 @@
                     <p class="hint">{t("aiOllamaHint")}</p>
                 {/if}
             {/if}
+
+            <label class="option auto-titles">
+                <input type="checkbox" bind:checked={autoTitles} />
+                <span>{t("autoTitles")}</span>
+            </label>
+            <p class="hint">{t("autoTitlesHint")}</p>
         {/if}
 
         {#if error}
@@ -147,6 +159,10 @@
         align-items: center;
         gap: 8px;
         cursor: pointer;
+    }
+
+    .auto-titles {
+        margin-top: 8px;
     }
 
     .missing {
