@@ -9,6 +9,8 @@ pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434";
 pub const UNKNOWN_CONTEXT_CEILING: u32 = 32768;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Reads model metadata from disk, which can be slow on a cold cache.
+const SHOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Room left in the context for the answer, and the cap on its length: without
 /// a cap a small model can keep generating long after it should have stopped.
 const ANSWER_TOKENS: u32 = 1024;
@@ -48,37 +50,44 @@ pub fn list_models(base: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The model's maximum context in tokens, when its metadata reports one.
-pub fn context_length(base: &str, model: &str) -> Option<u32> {
-    let response = client(Some(PROBE_TIMEOUT))
-        .ok()?
+/// The model's maximum context in tokens: `Ok(None)` when its metadata does
+/// not report one, `Err` when Ollama could not be asked. Only the first falls
+/// back to a default ceiling; guessing after a failure could send a prompt
+/// the model then silently truncates.
+pub fn context_length(base: &str, model: &str) -> Result<Option<u32>, String> {
+    let response = client(Some(SHOW_TIMEOUT))?
         .post(format!("{base}/api/show"))
         .body(json!({ "model": model }).to_string())
         .send()
-        .ok()?;
-    let body = parse_json(response.error_for_status().ok()?).ok()?;
+        .and_then(Response::error_for_status)
+        .map_err(|e| format!("Failed to read model details from Ollama: {}", e))?;
+    let body = parse_json(response)?;
     let info = &body["model_info"];
-    let architecture = info["general.architecture"].as_str()?;
-    let length = info[format!("{architecture}.context_length")].as_u64()?;
-    u32::try_from(length).ok()
+    let Some(architecture) = info["general.architecture"].as_str() else {
+        return Ok(None);
+    };
+    let length = info[format!("{architecture}.context_length")].as_u64();
+    Ok(length.and_then(|l| u32::try_from(l).ok()))
 }
 
 /// Context to request for `prompt`: what it needs plus room for the answer.
 /// Ollama silently drops the start of a prompt that does not fit, so a prompt
 /// that needs more than `ceiling` is refused rather than sent capped.
+///
+/// Portuguese measured 3.0 chars/token; counting 2.5 leaves ~20% for denser
+/// text (numbers, names, other languages) and the chat template.
 pub fn context_window(prompt: &str, ceiling: u32) -> Result<u32, String> {
-    let prompt_tokens = u32::try_from(prompt.chars().count() / 3).unwrap_or(u32::MAX);
+    let prompt_tokens = u32::try_from(prompt.chars().count() * 2 / 5).unwrap_or(u32::MAX);
     let needed = prompt_tokens
         .saturating_add(ANSWER_TOKENS)
         .div_ceil(1024)
-        .saturating_mul(1024)
-        .max(MIN_CONTEXT);
+        .saturating_mul(1024);
     if needed > ceiling {
         return Err(format!(
             "Transcription is too long for this model (needs about {needed} tokens, the model allows {ceiling})"
         ));
     }
-    Ok(needed)
+    Ok(needed.max(MIN_CONTEXT.min(ceiling)))
 }
 
 pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<String, String> {
@@ -86,6 +95,8 @@ pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<Strin
         "model": model,
         "messages": [{ "role": "user", "content": prompt }],
         "stream": false,
+        // A reasoning model would spend the answer's token budget thinking.
+        "think": false,
         "options": { "num_ctx": num_ctx, "num_predict": ANSWER_TOKENS },
     });
     // No overall timeout: on a CPU-only machine reading a one-hour transcript
@@ -120,7 +131,7 @@ fn parse_chat_response(status: reqwest::StatusCode, body: &Value) -> Result<Stri
 
 /// Summarizes `prompt` with `model`, sizing the context to the prompt.
 pub fn complete(base: &str, model: &str, prompt: &str) -> Result<String, String> {
-    let ceiling = context_length(base, model).unwrap_or(UNKNOWN_CONTEXT_CEILING);
+    let ceiling = context_length(base, model)?.unwrap_or(UNKNOWN_CONTEXT_CEILING);
     let num_ctx = context_window(prompt, ceiling)?;
     chat(base, model, prompt, num_ctx)
 }
@@ -191,14 +202,14 @@ mod tests {
 
     #[test]
     fn context_window_rounds_up_to_1024() {
-        let prompt = "a".repeat(3 * 5000);
-        assert_eq!(context_window(&prompt, 32768), Ok(6144));
+        let prompt = "a".repeat(15000); // 6000 + 1024 = 7024 → 7168
+        assert_eq!(context_window(&prompt, 32768), Ok(7168));
     }
 
     #[test]
     fn context_window_counts_chars_not_bytes() {
-        let prompt = "ç".repeat(3 * 5000);
-        assert_eq!(context_window(&prompt, 32768), Ok(6144));
+        let prompt = "ç".repeat(15000);
+        assert_eq!(context_window(&prompt, 32768), Ok(7168));
     }
 
     #[test]
@@ -209,8 +220,22 @@ mod tests {
 
     #[test]
     fn context_window_accepts_exactly_the_ceiling() {
-        let prompt = "a".repeat(3 * (8192 - 1024));
+        let prompt = "a".repeat(17920); // 7168 + 1024 = 8192
         assert_eq!(context_window(&prompt, 8192), Ok(8192));
+    }
+
+    #[test]
+    fn context_window_floor_never_exceeds_a_small_model() {
+        assert_eq!(context_window("short", 2048), Ok(2048));
+    }
+
+    #[test]
+    fn context_window_leaves_room_for_denser_text() {
+        // Measured Portuguese ran at 3.0 chars/token; numbers, names and other
+        // languages run denser. At 2.6 chars/token this prompt is ~13 846 tokens.
+        let prompt = "a".repeat(36000);
+        let window = context_window(&prompt, 32768).unwrap();
+        assert!(window >= 36000 * 10 / 26 + 1024, "{window}");
     }
 
     #[test]
@@ -240,7 +265,7 @@ mod tests {
             200,
             r#"{"model_info":{"general.architecture":"qwen2","qwen2.context_length":32768}}"#,
         )]);
-        assert_eq!(context_length(&base, "qwen2.5:1.5b"), Some(32768));
+        assert_eq!(context_length(&base, "qwen2.5:1.5b"), Ok(Some(32768)));
         let (line, body) = requests.recv().unwrap();
         assert!(line.starts_with("POST /api/show"));
         assert_eq!(json(&body)["model"], "qwen2.5:1.5b");
@@ -249,7 +274,13 @@ mod tests {
     #[test]
     fn context_length_is_none_without_model_info() {
         let (base, _requests) = serve(vec![(200, "{}")]);
-        assert_eq!(context_length(&base, "m"), None);
+        assert_eq!(context_length(&base, "m"), Ok(None));
+    }
+
+    #[test]
+    fn context_length_fails_when_ollama_fails() {
+        let (base, _requests) = serve(vec![(500, r#"{"error":"boom"}"#)]);
+        assert!(context_length(&base, "m").is_err());
     }
 
     #[test]
@@ -266,6 +297,7 @@ mod tests {
         assert_eq!(sent["stream"], false);
         assert_eq!(sent["options"]["num_ctx"], 6144);
         assert_eq!(sent["options"]["num_predict"], 1024);
+        assert_eq!(sent["think"], false);
         assert_eq!(sent["messages"][0]["role"], "user");
         assert_eq!(sent["messages"][0]["content"], "o prompt");
     }
@@ -317,11 +349,21 @@ mod tests {
     #[test]
     fn complete_falls_back_to_32768_when_show_has_no_length() {
         let (base, requests) = serve(vec![(200, "{}"), (200, CHAT_OK)]);
-        let prompt = "a".repeat(3 * 20000);
+        let prompt = "a".repeat(60000); // 24000 + 1024 → 25600
         assert_eq!(complete(&base, "m", &prompt), Ok("ok".to_string()));
         requests.recv().unwrap();
         let (_, body) = requests.recv().unwrap();
-        assert_eq!(json(&body)["options"]["num_ctx"], 21504);
+        assert_eq!(json(&body)["options"]["num_ctx"], 25600);
+    }
+
+    #[test]
+    fn complete_fails_without_calling_chat_when_show_fails() {
+        let (base, requests) = serve(vec![(500, r#"{"error":"boom"}"#), (200, CHAT_OK)]);
+        assert!(complete(&base, "m", "curto").is_err());
+        requests.recv().unwrap();
+        assert!(requests
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
     }
 
     #[test]
