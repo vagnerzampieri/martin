@@ -369,7 +369,8 @@ mod tests {
     #[test]
     #[ignore = "needs a running Ollama with qwen2.5:1.5b"]
     fn real_ollama_summarizes_portuguese() {
-        let prompt = crate::llm::build_prompt(
+        let prompt = crate::llm::prompt::render(
+            crate::llm::prompt::DEFAULT_SUMMARY_PROMPT,
             "Alice disse que o orçamento fecha em março. Bob vai revisar os contratos.",
         );
         let summary = complete(DEFAULT_BASE, "qwen2.5:1.5b", &prompt).unwrap();

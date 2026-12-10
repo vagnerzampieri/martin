@@ -22,8 +22,8 @@ use global_dictation::shared_transcriber::{
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, SearchHit, Store, Transcription};
 use dictation::DictationSession;
-use llm::build_prompt;
 use llm::choice::{self, AiStatus, Resolution};
+use llm::prompt::{render, DEFAULT_SUMMARY_PROMPT};
 use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
 use transcribe::segment::Segment;
@@ -410,7 +410,7 @@ async fn summarize_transcription(state: State<'_, AppState>, id: i64) -> Result<
         store.get(id)?.text
     };
     let choice = load_ai_choice(&state)?;
-    let prompt = build_prompt(&text);
+    let prompt = render(DEFAULT_SUMMARY_PROMPT, &text);
 
     let summary =
         tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
