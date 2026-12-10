@@ -23,6 +23,7 @@ use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, Store, Transcription};
 use dictation::DictationSession;
 use summarize::{build_prompt, call_claude_cli, is_claude_cli_available};
+use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
 use transcribe::whisper::Transcriber;
 
@@ -217,6 +218,7 @@ async fn transcribe_pending_recording(
         pending_id, pending.duration_secs
     );
 
+    check_cpu_support()?;
     let data_dir = state.data_dir.clone();
     let app_for_model = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || model::ensure_model(&data_dir, &app_for_model))
@@ -411,6 +413,7 @@ async fn start_dictation(
         }
     }
 
+    check_cpu_support()?;
     let data_dir = state.data_dir.clone();
     let app_for_model = app_handle.clone();
     tauri::async_runtime::spawn_blocking(move || model::ensure_model(&data_dir, &app_for_model))
@@ -714,11 +717,18 @@ fn check_model_exists(state: State<'_, AppState>) -> bool {
     model::model_exists(&state.data_dir)
 }
 
+/// Lets the UI warn before the model download on a CPU whisper cannot run on.
+#[tauri::command]
+fn check_cpu() -> Result<(), String> {
+    check_cpu_support()
+}
+
 #[tauri::command]
 async fn download_whisper_model(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    check_cpu_support()?;
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || model::download_model(&data_dir, &app_handle))
         .await
@@ -918,6 +928,7 @@ async fn set_global_dictation(
     language: String,
 ) -> Result<GlobalDictationStatus, String> {
     if enabled {
+        check_cpu_support()?;
         enable_global_dictation(app_handle, language, Trigger::User).await
     } else {
         controller::disable(&app_handle, &language).await
@@ -991,6 +1002,7 @@ pub fn run() {
             start_dictation,
             stop_dictation,
             check_model_exists,
+            check_cpu,
             download_whisper_model,
             get_global_dictation_status,
             set_global_dictation,

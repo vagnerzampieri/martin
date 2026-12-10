@@ -75,6 +75,8 @@ const translations = {
     "globalDictation.stateRecording": "Gravando",
     "globalDictation.stateTranscribing": "Transcrevendo",
     "globalDictation.stateError": "Erro",
+    cpuUnsupported:
+      "Este processador não tem as instruções que o Martin usa para transcrever, então a transcrição não funciona nesta máquina. O histórico continua disponível.",
   },
   en: {
     record: "Record",
@@ -151,6 +153,8 @@ const translations = {
     "globalDictation.stateRecording": "Recording",
     "globalDictation.stateTranscribing": "Transcribing",
     "globalDictation.stateError": "Error",
+    cpuUnsupported:
+      "This processor lacks the instructions Martin uses to transcribe, so transcription does not work on this machine. History is still available.",
   },
 };
 
