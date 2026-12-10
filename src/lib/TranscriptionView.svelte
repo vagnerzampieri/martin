@@ -4,6 +4,8 @@
     import { t } from "./i18n.js";
     import ExportMenu from "./ExportMenu.svelte";
     import { findMatches, splitHighlighted } from "./highlight.js";
+    import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
+    import AiSettings from "./AiSettings.svelte";
 
     let { transcription, onBack, highlight = "" } = $props();
 
@@ -14,7 +16,10 @@
     let summarizing = $state(false);
     let localSummary = $state("");
     let summaryText = $derived(localSummary || transcription.summary || "");
-    let claudeAvailable = $state(false);
+    /** @type {any} */
+    let aiStatus = $state(null);
+    let summaryAction = $derived(summaryButton(aiStatus));
+    let showAiSettings = $state(false);
     let error = $state("");
     /** @type {HTMLElement | undefined} */
     let root = $state();
@@ -28,14 +33,30 @@
         root?.querySelector("mark")?.scrollIntoView({ block: "center" });
     });
 
-    onMount(async () => {
+    async function loadAiStatus() {
         try {
-            claudeAvailable = await invoke("check_claude_cli");
+            aiStatus = await invoke("ai_status");
         } catch (e) {
-            console.error("Failed to check Claude CLI availability:", e);
-            claudeAvailable = false;
+            console.error("Failed to check the AI backend:", e);
+            aiStatus = null;
         }
+    }
+
+    // Runs on mount and again whenever the AI settings are saved, from this
+    // view's modal or the header's.
+    $effect(() => {
+        $aiSettingsVersion;
+        loadAiStatus();
     });
+
+    function closeAiSettings() {
+        showAiSettings = false;
+    }
+
+    function onSummarizeClick() {
+        if (summaryAction.action === "choose") showAiSettings = true;
+        else summarize();
+    }
 
     async function copyToClipboard() {
         try {
@@ -68,19 +89,29 @@
             const summary = await invoke("summarize_transcription", { id: transcription.id });
             localSummary = summary;
         } catch (e) {
-            error = `${t("summarize")}: ${e}`;
+            const key = summaryErrorKey(e);
+            error = `${t("summarize")}: ${key ? t(key) : e}`;
         } finally {
             summarizing = false;
         }
     }
 </script>
 
+{#if showAiSettings}
+    <AiSettings onClose={closeAiSettings} />
+{/if}
+
 <div class="view" bind:this={root}>
     <div class="header">
         <button class="btn-back" onclick={onBack}>← {t("back")}</button>
         <div class="header-actions">
-            {#if !summaryText && claudeAvailable}
-                <button class="btn-action" onclick={summarize} disabled={summarizing}>
+            {#if !summaryText}
+                <button
+                    class="btn-action"
+                    onclick={onSummarizeClick}
+                    disabled={summarizing || summaryAction.action === "disabled"}
+                    title={summaryAction.reasonKey ? t(summaryAction.reasonKey) : ""}
+                >
                     {summarizing ? t("summarizing") : t("summarize")}
                 </button>
             {/if}

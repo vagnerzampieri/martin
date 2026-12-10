@@ -51,7 +51,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Transcription history** — browse, view, copy, and delete past transcriptions
 - **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
 - **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
-- **AI summary** — summarize transcriptions with key points via Claude Code CLI, with copy support
+- **AI summary** — summarize transcriptions with key points using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
 
 ## Requirements
@@ -228,7 +228,11 @@ src-tauri/src/
 ├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
 ├── postprocess.rs      # Pure text normalization: voice commands, spacing, capitalization
-├── summarize.rs        # Claude CLI integration for AI summaries
+├── llm/                # AI summaries
+│   ├── mod.rs          # LlmBackend: Claude CLI or Ollama
+│   ├── claude_cli.rs   # `claude -p` and the PATH lookup
+│   ├── ollama.rs       # Ollama HTTP client, context sizing
+│   └── choice.rs       # the user's backend choice and what is installed
 ├── vad.rs              # Pure RMS-based silence detection helpers
 └── transcribe/
     ├── whisper.rs      # Whisper transcription + WAV loading + resampling

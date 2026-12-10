@@ -2,9 +2,9 @@ mod audio;
 mod db;
 mod dictation;
 mod global_dictation;
+mod llm;
 mod model;
 mod postprocess;
-mod summarize;
 mod transcribe;
 mod vad;
 
@@ -22,7 +22,8 @@ use global_dictation::shared_transcriber::{
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, SearchHit, Store, Transcription};
 use dictation::DictationSession;
-use summarize::{build_prompt, call_claude_cli, is_claude_cli_available};
+use llm::build_prompt;
+use llm::choice::{self, AiStatus, Resolution};
 use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
 use transcribe::segment::Segment;
@@ -371,23 +372,50 @@ fn delete_transcription(state: State<'_, AppState>, id: i64) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn check_claude_cli() -> bool {
-    is_claude_cli_available()
+async fn ai_status(state: State<'_, AppState>) -> Result<AiStatus, String> {
+    let choice = load_ai_choice(&state)?;
+    tauri::async_runtime::spawn_blocking(move || choice::status(&choice, &choice::detect()))
+        .await
+        .map_err(|e| format!("AI status task failed: {}", e))
+}
+
+#[tauri::command]
+fn set_ai_backend(
+    state: State<'_, AppState>,
+    backend: String,
+    ollama_model: Option<String>,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    choice::save(&store, &backend, ollama_model.as_deref())
+}
+
+fn load_ai_choice(state: &State<'_, AppState>) -> Result<choice::Choice, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    choice::load(&store)
+}
+
+/// Picks the backend the same way `ai_status` reports it, then summarizes.
+fn summarize_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
+    match choice::resolve(choice, &choice::detect()) {
+        Resolution::Ready(backend) => backend.complete(prompt),
+        Resolution::NeedsChoice => Err("needs_choice".to_string()),
+        Resolution::Unavailable(reason) => Err(reason.code().to_string()),
+    }
 }
 
 #[tauri::command]
 async fn summarize_transcription(state: State<'_, AppState>, id: i64) -> Result<String, String> {
     let text = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let transcription = store.get(id)?;
-        transcription.text
+        store.get(id)?.text
     };
-
+    let choice = load_ai_choice(&state)?;
     let prompt = build_prompt(&text);
 
-    let summary = tauri::async_runtime::spawn_blocking(move || call_claude_cli(&prompt))
-        .await
-        .map_err(|e| format!("Summary task failed: {}", e))??;
+    let summary =
+        tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
+            .await
+            .map_err(|e| format!("Summary task failed: {}", e))??;
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.save_summary(id, &summary)?;
@@ -1031,7 +1059,8 @@ pub fn run() {
             search_transcriptions,
             get_transcription,
             delete_transcription,
-            check_claude_cli,
+            ai_status,
+            set_ai_backend,
             summarize_transcription,
             list_pending_recordings,
             delete_pending_recording,
