@@ -205,7 +205,10 @@ cargo test               # Run Rust tests
 npm run check            # Svelte/TypeScript type checking
 cargo fmt                # Format Rust code
 cargo clippy             # Lint Rust code
+./scripts/build-release.sh  # Release packages (.deb, .rpm, AppImage)
 ```
+
+Build release packages with `scripts/build-release.sh`, not `cargo tauri build` directly. whisper.cpp is compiled for a fixed x86-64 level (AVX, AVX2, FMA, F16C) through `src-tauri/cmake/portable.cmake`, so the package runs on other machines and not only on the one that built it. The script rebuilds whisper.cpp from scratch, because an older `target/` may still hold a build tuned to your CPU, and fails if the result is not portable. On a CPU without those features, martin shows an error instead of loading the model.
 
 ## Architecture
 
