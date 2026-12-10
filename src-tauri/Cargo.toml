@@ -31,7 +31,6 @@ cpal = "0.15"
 hound = "3.5"
 whisper-rs = "0.14"
 rusqlite = { version = "0.31", features = ["bundled"] }
-libc = "0.2"
 arboard = { version = "3", default-features = false }
 enigo = "0.6"
 reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
@@ -46,5 +45,6 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts", "remote_desktop", "screencast"] }
 futures-util = "0.3"
