@@ -20,9 +20,15 @@
     let selectedTranscription = $state(null);
     let modelReady = $state(true);
     let checkingModel = $state(true);
+    let cpuError = $state("");
 
     onMount(() => {
         (async () => {
+            try {
+                await invoke("check_cpu");
+            } catch (e) {
+                cpuError = String(e);
+            }
             try {
                 modelReady = await invoke("check_model_exists");
             } catch {
@@ -84,7 +90,11 @@
     {#if showGlossary}
         <Glossary onClose={() => (showGlossary = false)} />
     {/if}
-    {#if !checkingModel && !modelReady}
+    {#if cpuError}
+        <div class="cpu-error" role="alert">
+            {t("cpuUnsupported")} ({cpuError})
+        </div>
+    {:else if !checkingModel && !modelReady}
         <ModelDownload onComplete={onModelDownloaded} onError={onModelError} />
     {/if}
     <header>
@@ -133,6 +143,14 @@
 </main>
 
 <style>
+    .cpu-error {
+        margin-bottom: 16px;
+        padding: 12px;
+        border: 1px solid var(--accent);
+        border-radius: var(--radius);
+        color: var(--accent);
+    }
+
     main {
         max-width: 700px;
         margin: 0 auto;

@@ -205,7 +205,10 @@ cargo test               # Run Rust tests
 npm run check            # Svelte/TypeScript type checking
 cargo fmt                # Format Rust code
 cargo clippy             # Lint Rust code
+./scripts/build-release.sh  # Release packages (.deb, .rpm, AppImage)
 ```
+
+Build release packages with `./scripts/build-release.sh`, not `cargo tauri build`: it compiles whisper.cpp for a fixed x86-64 level (AVX2) so the package runs on other machines, and fails if the build is tied to your CPU. On a CPU without AVX2, martin shows a warning at startup instead of downloading the model.
 
 ## Architecture
 
