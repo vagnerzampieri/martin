@@ -102,6 +102,13 @@ pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<Strin
         .ok_or_else(|| "Ollama response has no message content".to_string())
 }
 
+/// Summarizes `prompt` with `model`, sizing the context to the prompt.
+pub fn complete(base: &str, model: &str, prompt: &str) -> Result<String, String> {
+    let ceiling = context_length(base, model).unwrap_or(UNKNOWN_CONTEXT_CEILING);
+    let num_ctx = context_window(prompt, ceiling)?;
+    chat(base, model, prompt, num_ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +258,42 @@ mod tests {
         let (base, _requests) = serve(vec![(404, r#"{"error":"model 'x' not found"}"#)]);
         let error = chat(&base, "x", "p", 4096).unwrap_err();
         assert!(error.contains("model 'x' not found"), "{error}");
+    }
+
+    const QWEN_SHOW: &str =
+        r#"{"model_info":{"general.architecture":"qwen2","qwen2.context_length":32768}}"#;
+    const CHAT_OK: &str = r#"{"message":{"role":"assistant","content":"ok"},"done":true}"#;
+
+    #[test]
+    fn complete_uses_the_model_ceiling_and_sends_the_estimate() {
+        let (base, requests) = serve(vec![(200, QWEN_SHOW), (200, CHAT_OK)]);
+        assert_eq!(complete(&base, "m", "curto"), Ok("ok".to_string()));
+        assert!(requests.recv().unwrap().0.starts_with("POST /api/show"));
+        let (line, body) = requests.recv().unwrap();
+        assert!(line.starts_with("POST /api/chat"));
+        assert_eq!(json(&body)["options"]["num_ctx"], 4096);
+    }
+
+    #[test]
+    fn complete_refuses_without_calling_chat_when_too_long() {
+        let small =
+            r#"{"model_info":{"general.architecture":"llama","llama.context_length":4096}}"#;
+        let (base, requests) = serve(vec![(200, small), (200, CHAT_OK)]);
+        let prompt = "a".repeat(3 * 8000);
+        assert!(complete(&base, "m", &prompt).is_err());
+        assert!(requests.recv().unwrap().0.starts_with("POST /api/show"));
+        assert!(requests
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+    }
+
+    #[test]
+    fn complete_falls_back_to_32768_when_show_has_no_length() {
+        let (base, requests) = serve(vec![(200, "{}"), (200, CHAT_OK)]);
+        let prompt = "a".repeat(3 * 20000);
+        assert_eq!(complete(&base, "m", &prompt), Ok("ok".to_string()));
+        requests.recv().unwrap();
+        let (_, body) = requests.recv().unwrap();
+        assert_eq!(json(&body)["options"]["num_ctx"], 21504);
     }
 }
