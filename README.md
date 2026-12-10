@@ -26,6 +26,8 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Pending recordings** — recordings are tracked in the database, survive app restarts, and can be transcribed or deleted from a list
 - **Non-blocking stop** — stopping long recordings runs mixing in the background, UI stays responsive
 - **Record while transcribing** — start a new recording or import another file while a previous transcription is still finalizing; progress is shown as a non-modal banner at the top of the app and stays visible across tabs
+- **Cancel a transcription** — stop a transcription that is still running; the recording stays in the pending list
+- **Timestamped segments** — each transcribed passage is stored with its start and end time, ready for subtitle export and speaker separation
 
 ### Dictation mode
 - **Real-time transcription** — speaks and sees text appear live as you talk
@@ -39,10 +41,12 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Silence-aware** — skips whisper passes during silence to save CPU
 - **Continuous auto-save** — partial transcript is persisted every 5 seconds; nothing is lost if the app crashes
 - **Audio preserved** — raw mic audio is saved as a WAV alongside the transcript so you can reprocess later if needed
+- **Global dictation** — hold Ctrl+Alt+Space in any app, speak, release, and the text is pasted where the cursor is (see [Global dictation](#global-dictation))
 
 ### General
 - **Auto-download model** — Whisper model downloads automatically on first use, with progress bar
 - **Local transcription** — Whisper runs on your machine, no internet needed
+- **Glossary** — register technical terms, names and acronyms Whisper tends to get wrong; they are used as a hint on every transcription
 - **Bilingual UI** — Portuguese and English, follows system locale (also used for transcription language)
 - **Transcription history** — browse, view, copy, and delete past transcriptions
 - **AI summary** — summarize transcriptions with key points via Claude Code CLI, with copy support
@@ -70,7 +74,7 @@ sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libpulse-d
 Download the latest `.deb` from [GitHub Releases](https://github.com/vagnerzampieri/martin/releases) and install:
 
 ```bash
-sudo apt install ./martin_0.1.0_amd64.deb
+sudo apt install ./martin_<version>_amd64.deb
 ```
 
 On first use, the app automatically downloads the Whisper model (~466MB). Internet required only for this one-time download.
@@ -127,6 +131,10 @@ The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ct
 If pasting is not possible, the text is copied to the clipboard and a notification says so.
 
 If you deny **Allow remote interaction**, global dictation stays on but only copies the text, and martin asks for the permission again the next time you turn it on or launch the app.
+
+### Glossary
+
+Click **Glossário** / **Glossary** in the header to add terms such as foreign author names, institution acronyms or project names. martin passes them to Whisper as a recognition hint on every recording, import and dictation. Only about 60 to 80 terms fit in the hint, so add the ones that show up most. A change takes effect on the next transcription, not on one already running.
 
 ### Voice commands (Portuguese)
 
@@ -210,14 +218,17 @@ src-tauri/src/
 │   ├── mix.rs          # WAV mixing (mic + system → single file)
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
-│   └── store.rs        # SQLite CRUD for transcriptions + pending recordings
+│   └── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
 ├── dictation.rs        # Real-time mic capture + transcription loop + level/state emitter
+├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
 ├── postprocess.rs      # Pure text normalization: voice commands, spacing, capitalization
 ├── summarize.rs        # Claude CLI integration for AI summaries
 ├── vad.rs              # Pure RMS-based silence detection helpers
 └── transcribe/
     ├── whisper.rs      # Whisper transcription + WAV loading + resampling
+    ├── segment.rs      # Timestamped transcript segment
+    ├── glossary.rs     # Glossary terms → Whisper initial prompt
     └── job.rs          # Finalize worker + cancel/progress orchestration
 
 src/
@@ -229,6 +240,8 @@ src/
 │   ├── recordingState.js   # Cross-tab recording state (survives navigation between tabs)
 │   ├── Recorder.svelte # Recording controls + pending recordings list
 │   ├── Dictation.svelte # Real-time dictation with state/level/provisional UI
+│   ├── GlobalDictationToggle.svelte # Global dictation switch + status
+│   ├── Glossary.svelte # Glossary modal
 │   ├── VuMeter.svelte  # Audio-level meter component
 │   ├── FinalizingProgress.svelte # Modal progress overlay (dictation finalize)
 │   ├── FinalizeBanner.svelte # Non-modal banner for pending-file finalize
