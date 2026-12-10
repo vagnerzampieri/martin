@@ -166,7 +166,12 @@ impl Transcriber {
                 &data.text,
             ));
         });
-        params.set_abort_callback_safe(should_abort);
+        // whisper-rs 0.14 stores the closure as Box<dyn FnMut() -> bool> but
+        // its trampoline reads the pointer as the closure's own type `F`, so
+        // a plain closure is never called and whisper reads garbage memory
+        // as the abort answer (random "error -6"). Passing the boxed type
+        // makes `F` match what is actually stored.
+        params.set_abort_callback_safe(Box::new(should_abort) as Box<dyn FnMut() -> bool>);
 
         let mut state = self
             .ctx
@@ -445,5 +450,53 @@ mod tests {
         assert_eq!(Transcriber::whisper_thread_count_for(8), 8);
         assert_eq!(Transcriber::whisper_thread_count_for(16), 8);
         assert_eq!(Transcriber::whisper_thread_count_for(64), 8);
+    }
+
+    // These run Whisper for real, so they need a downloaded model:
+    // `cargo test -- --ignored` after `./scripts/download-model.sh small`.
+    fn installed_model() -> Transcriber {
+        let home = std::env::var("HOME").expect("HOME is set");
+        let model =
+            PathBuf::from(home).join(".local/share/com.nuuvem.martin/models/ggml-small.bin");
+        Transcriber::new(&model).expect("the small model is installed")
+    }
+
+    fn transcribe_silence_counting_abort_polls(
+        abort_answer: bool,
+    ) -> (Result<String, String>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = polls.clone();
+        let result = installed_model().transcribe_with_callbacks(
+            &vec![0.0; 16_000 * 5],
+            "pt",
+            None,
+            |_p: i32| {},
+            |_seg: Segment| {},
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                abort_answer
+            },
+        );
+        (result, polls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    #[ignore = "needs the Whisper model"]
+    fn whisper_polls_the_abort_callback() {
+        let (result, polls) = transcribe_silence_counting_abort_polls(false);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(polls > 0);
+    }
+
+    #[test]
+    #[ignore = "needs the Whisper model"]
+    fn abort_callback_returning_true_stops_whisper() {
+        let (result, _) = transcribe_silence_counting_abort_polls(true);
+
+        assert!(result.is_err());
     }
 }
