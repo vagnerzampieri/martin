@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { get } from "svelte/store";
-import { pickerSelection, templateErrorKey, templatesChanged, templatesVersion } from "./promptTemplates.js";
+import { deleteClick, pickerSelection, templateErrorKey, templatesChanged, templatesVersion } from "./promptTemplates.js";
 
 describe("templateErrorKey", () => {
     it.each([
@@ -45,5 +45,19 @@ describe("pickerSelection", () => {
 
     it("is null when there are no templates", () => {
         expect(pickerSelection(2, { templates: [], selected_id: null })).toBeNull();
+    });
+});
+
+describe("deleteClick", () => {
+    it("arms the first click instead of deleting", () => {
+        expect(deleteClick(null, 3)).toEqual({ armedId: 3, remove: false });
+    });
+
+    it("deletes on a second click on the same template", () => {
+        expect(deleteClick(3, 3)).toEqual({ armedId: null, remove: true });
+    });
+
+    it("moves the arming to another template without deleting", () => {
+        expect(deleteClick(3, 4)).toEqual({ armedId: 4, remove: false });
     });
 });

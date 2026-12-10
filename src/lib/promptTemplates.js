@@ -42,3 +42,16 @@ export function pickerSelection(currentId, list) {
     if (list.templates.some((template) => template.id === currentId)) return currentId;
     return list.selected_id;
 }
+
+/**
+ * Deleting a template takes two clicks on its button: the first arms it, the
+ * second deletes. A prompt can take a while to write, so one stray click must
+ * not lose it.
+ * @param {number | null} armedId the template whose delete button is armed
+ * @param {number} clickedId
+ * @returns {{ armedId: number | null, remove: boolean }}
+ */
+export function deleteClick(armedId, clickedId) {
+    if (armedId === clickedId) return { armedId: null, remove: true };
+    return { armedId: clickedId, remove: false };
+}

@@ -2,7 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { onMount, tick } from "svelte";
     import { t } from "./i18n.js";
-    import { templateErrorKey, templatesChanged } from "./promptTemplates.js";
+    import { deleteClick, templateErrorKey, templatesChanged } from "./promptTemplates.js";
 
     /** @typedef {{ id: number, name: string, prompt: string }} PromptTemplate */
 
@@ -15,6 +15,8 @@
     let name = $state("");
     let prompt = $state("");
     let error = $state("");
+    /** @type {number | null} the template whose delete is waiting for a second click */
+    let armedDeleteId = $state(null);
 
     /** @type {HTMLElement | null} */
     let lastFocused = null;
@@ -81,6 +83,13 @@
     }
 
     /** @param {PromptTemplate} template */
+    async function onDeleteClick(template) {
+        const step = deleteClick(armedDeleteId, template.id);
+        armedDeleteId = step.armedId;
+        if (step.remove) await remove(template);
+    }
+
+    /** @param {PromptTemplate} template */
     async function remove(template) {
         try {
             await invoke("delete_prompt_template", { id: template.id });
@@ -121,11 +130,13 @@
                         </button>
                         <button
                             class="remove"
-                            onclick={() => remove(template)}
+                            class:armed={armedDeleteId === template.id}
+                            onclick={() => onDeleteClick(template)}
+                            onblur={() => armedDeleteId === template.id && (armedDeleteId = null)}
                             title={t("deleteTemplate")}
                             aria-label={`${t("deleteTemplate")} ${template.name}`}
                         >
-                            ×
+                            {armedDeleteId === template.id ? t("confirmDeleteTemplate") : "×"}
                         </button>
                     </li>
                 {/each}
@@ -231,8 +242,14 @@
         padding: 0 6px;
     }
 
-    .remove:hover {
+    .remove:hover,
+    .remove.armed {
         color: var(--danger, #c0392b);
+    }
+
+    .remove.armed {
+        font-size: 0.85rem;
+        font-weight: 600;
     }
 
     .form {
