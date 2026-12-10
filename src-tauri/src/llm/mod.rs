@@ -1,4 +1,5 @@
 pub mod claude_cli;
+pub mod ollama;
 
 /// The language model a summary is sent to.
 #[derive(Debug, Clone, PartialEq, Eq)]

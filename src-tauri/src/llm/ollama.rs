@@ -1,0 +1,255 @@
+use std::time::Duration;
+
+use reqwest::blocking::{Client, Response};
+use serde_json::{json, Value};
+
+/// Where Ollama listens by default.
+pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434";
+/// Context ceiling for a model whose metadata does not report one.
+pub const UNKNOWN_CONTEXT_CEILING: u32 = 32768;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// CPU inference over a long transcript takes minutes.
+const CHAT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ANSWER_TOKENS: u32 = 1024;
+const MIN_CONTEXT: u32 = 4096;
+
+fn client(timeout: Duration) -> Result<Client, String> {
+    // Ollama is on localhost: a proxy from the environment must not intercept it.
+    Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))
+}
+
+fn parse_json(response: Response) -> Result<Value, String> {
+    let text = response
+        .text()
+        .map_err(|e| format!("Failed to read Ollama response: {}", e))?;
+    serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from Ollama: {}", e))
+}
+
+/// Installed model names, in Ollama's order; `None` when Ollama is not reachable.
+pub fn list_models(base: &str) -> Option<Vec<String>> {
+    let response = client(PROBE_TIMEOUT)
+        .ok()?
+        .get(format!("{base}/api/tags"))
+        .send()
+        .ok()?;
+    let body = parse_json(response.error_for_status().ok()?).ok()?;
+    body["models"]
+        .as_array()?
+        .iter()
+        .map(|model| model["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The model's maximum context in tokens, when its metadata reports one.
+pub fn context_length(base: &str, model: &str) -> Option<u32> {
+    let response = client(PROBE_TIMEOUT)
+        .ok()?
+        .post(format!("{base}/api/show"))
+        .body(json!({ "model": model }).to_string())
+        .send()
+        .ok()?;
+    let body = parse_json(response.error_for_status().ok()?).ok()?;
+    let info = &body["model_info"];
+    let architecture = info["general.architecture"].as_str()?;
+    let length = info[format!("{architecture}.context_length")].as_u64()?;
+    u32::try_from(length).ok()
+}
+
+/// Context to request for `prompt`: what it needs plus room for the answer.
+/// Ollama silently drops the start of a prompt that does not fit, so a prompt
+/// that needs more than `ceiling` is refused rather than sent capped.
+pub fn context_window(prompt: &str, ceiling: u32) -> Result<u32, String> {
+    let prompt_tokens = u32::try_from(prompt.chars().count() / 3).unwrap_or(u32::MAX);
+    let needed = prompt_tokens
+        .saturating_add(ANSWER_TOKENS)
+        .div_ceil(1024)
+        .saturating_mul(1024)
+        .max(MIN_CONTEXT);
+    if needed > ceiling {
+        return Err(format!(
+            "Transcription is too long for this model (needs about {needed} tokens, the model allows {ceiling})"
+        ));
+    }
+    Ok(needed)
+}
+
+pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<String, String> {
+    let request = json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": prompt }],
+        "stream": false,
+        "options": { "num_ctx": num_ctx },
+    });
+    let response = client(CHAT_TIMEOUT)?
+        .post(format!("{base}/api/chat"))
+        .body(request.to_string())
+        .send()
+        .map_err(|e| format!("Failed to reach Ollama: {}", e))?;
+    let status = response.status();
+    let body = parse_json(response)?;
+    if !status.is_success() {
+        let detail = body["error"].as_str().unwrap_or("no details");
+        return Err(format!("Ollama failed ({status}): {detail}"));
+    }
+    body["message"]["content"]
+        .as_str()
+        .map(|content| content.trim().to_string())
+        .ok_or_else(|| "Ollama response has no message content".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{self, Receiver};
+
+    /// A one-shot HTTP server: answers one connection per canned response,
+    /// in order, and hands back each request's first line and body.
+    fn serve(responses: Vec<(u16, &str)>) -> (String, Receiver<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let responses: Vec<(u16, String)> = responses
+            .into_iter()
+            .map(|(s, b)| (s, b.to_string()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first_line = String::new();
+                reader.read_line(&mut first_line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                tx.send((
+                    first_line.trim().to_string(),
+                    String::from_utf8(request_body).unwrap(),
+                ))
+                .unwrap();
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base, rx)
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn context_window_has_a_floor_of_4096() {
+        assert_eq!(context_window("short", 32768), Ok(4096));
+    }
+
+    #[test]
+    fn context_window_rounds_up_to_1024() {
+        let prompt = "a".repeat(3 * 5000);
+        assert_eq!(context_window(&prompt, 32768), Ok(6144));
+    }
+
+    #[test]
+    fn context_window_counts_chars_not_bytes() {
+        let prompt = "ç".repeat(3 * 5000);
+        assert_eq!(context_window(&prompt, 32768), Ok(6144));
+    }
+
+    #[test]
+    fn context_window_refuses_above_the_ceiling() {
+        let prompt = "a".repeat(3 * 40000);
+        assert!(context_window(&prompt, 32768).is_err());
+    }
+
+    #[test]
+    fn context_window_accepts_exactly_the_ceiling() {
+        let prompt = "a".repeat(3 * (8192 - 1024));
+        assert_eq!(context_window(&prompt, 8192), Ok(8192));
+    }
+
+    #[test]
+    fn list_models_returns_names_in_order() {
+        let (base, requests) = serve(vec![(
+            200,
+            r#"{"models":[{"name":"qwen2.5:1.5b"},{"name":"llama3.2"}]}"#,
+        )]);
+        assert_eq!(
+            list_models(&base),
+            Some(vec!["qwen2.5:1.5b".to_string(), "llama3.2".to_string()])
+        );
+        assert!(requests.recv().unwrap().0.starts_with("GET /api/tags"));
+    }
+
+    #[test]
+    fn list_models_is_none_when_nothing_listens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        assert_eq!(list_models(&base), None);
+    }
+
+    #[test]
+    fn context_length_reads_the_architecture_key() {
+        let (base, requests) = serve(vec![(
+            200,
+            r#"{"model_info":{"general.architecture":"qwen2","qwen2.context_length":32768}}"#,
+        )]);
+        assert_eq!(context_length(&base, "qwen2.5:1.5b"), Some(32768));
+        let (line, body) = requests.recv().unwrap();
+        assert!(line.starts_with("POST /api/show"));
+        assert_eq!(json(&body)["model"], "qwen2.5:1.5b");
+    }
+
+    #[test]
+    fn context_length_is_none_without_model_info() {
+        let (base, _requests) = serve(vec![(200, "{}")]);
+        assert_eq!(context_length(&base, "m"), None);
+    }
+
+    #[test]
+    fn chat_sends_num_ctx_and_returns_the_content() {
+        let (base, requests) = serve(vec![(
+            200,
+            r#"{"message":{"role":"assistant","content":"  resumo  "},"done":true}"#,
+        )]);
+        assert_eq!(chat(&base, "m", "o prompt", 6144), Ok("resumo".to_string()));
+        let (line, body) = requests.recv().unwrap();
+        assert!(line.starts_with("POST /api/chat"));
+        let sent = json(&body);
+        assert_eq!(sent["model"], "m");
+        assert_eq!(sent["stream"], false);
+        assert_eq!(sent["options"]["num_ctx"], 6144);
+        assert_eq!(sent["messages"][0]["role"], "user");
+        assert_eq!(sent["messages"][0]["content"], "o prompt");
+    }
+
+    #[test]
+    fn chat_surfaces_the_ollama_error_message() {
+        let (base, _requests) = serve(vec![(404, r#"{"error":"model 'x' not found"}"#)]);
+        let error = chat(&base, "x", "p", 4096).unwrap_err();
+        assert!(error.contains("model 'x' not found"), "{error}");
+    }
+}
