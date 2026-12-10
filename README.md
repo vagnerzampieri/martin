@@ -49,6 +49,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Glossary** — register technical terms, names and acronyms Whisper tends to get wrong; they are used as a hint on every transcription
 - **Bilingual UI** — Portuguese and English, follows system locale (also used for transcription language)
 - **Transcription history** — browse, view, copy, and delete past transcriptions
+- **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
 - **AI summary** — summarize transcriptions with key points via Claude Code CLI, with copy support
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
 
