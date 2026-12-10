@@ -1,4 +1,5 @@
 mod audio;
+mod auto_title;
 mod db;
 mod dictation;
 mod global_dictation;
@@ -310,7 +311,9 @@ async fn transcribe_pending_recording(
             let _ = s.current_job.lock().map(|mut g| *g = None);
         }
 
-        finish_job(job, outcome, store_for_worker, app);
+        if finish_job(job, outcome, store_for_worker, app.clone()) {
+            auto_title::spawn_auto_title(app, job_id);
+        }
     });
 
     Ok(id)
@@ -394,8 +397,8 @@ fn load_ai_choice(state: &State<'_, AppState>) -> Result<choice::Choice, String>
     choice::load(&store)
 }
 
-/// Picks the backend the same way `ai_status` reports it, then summarizes.
-fn summarize_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
+/// Picks the backend the same way `ai_status` reports it, then sends the prompt.
+fn complete_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
     match choice::resolve(choice, &choice::detect()) {
         Resolution::Ready(backend) => backend.complete(prompt),
         Resolution::NeedsChoice => Err("needs_choice".to_string()),
@@ -432,7 +435,7 @@ async fn summarize_transcription(
     let prompt = summary_prompt(template.as_ref(), &text);
 
     let summary =
-        tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
+        tauri::async_runtime::spawn_blocking(move || complete_with_choice(&choice, &prompt))
             .await
             .map_err(|e| format!("Summary task failed: {}", e))??;
     let summary = checked_summary(summary)?;
@@ -752,6 +755,7 @@ async fn stop_dictation(
             "transcription://complete",
             CompletePayload { id, transcription },
         );
+        auto_title::spawn_auto_title(app_handle.clone(), id);
         return Ok(id);
     }
 
@@ -832,7 +836,9 @@ async fn stop_dictation(
             let _ = s.current_job.lock().map(|mut g| *g = None);
         }
 
-        finish_job(job, outcome, store_for_worker, app);
+        if finish_job(job, outcome, store_for_worker, app.clone()) {
+            auto_title::spawn_auto_title(app, job_id);
+        }
     });
 
     Ok(id)

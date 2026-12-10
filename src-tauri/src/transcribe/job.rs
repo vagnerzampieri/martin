@@ -425,12 +425,13 @@ fn save_completion(
 /// `current_job` from `AppState` BEFORE calling `finish_job` so that any
 /// frontend handler reacting to the emitted terminal event can immediately
 /// initiate a new job without seeing a stale `current_job` reservation.
+/// Returns true only when a complete transcription was saved.
 pub fn finish_job(
     job: TranscriptionJob,
     outcome: FinalizeOutcome,
     store: Arc<Mutex<Store>>,
     app_handle: AppHandle,
-) {
+) -> bool {
     let id = job.id;
     match outcome {
         FinalizeOutcome::Complete(completion) => {
@@ -448,10 +449,12 @@ pub fn finish_job(
                         "transcription://complete",
                         CompletePayload { id, transcription },
                     );
+                    true
                 }
                 Err(e) => {
                     eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
                     let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: e });
+                    false
                 }
             }
         }
@@ -464,12 +467,14 @@ pub fn finish_job(
                 let _ = s.delete(id);
             }
             let _ = app_handle.emit("transcription://cancelled", CancelledPayload { id });
+            false
         }
         FinalizeOutcome::Error(err) => {
             // Row stays partial (status='partial') with whatever the
             // debounced segment callback persisted. The user sees it in
             // History via the partial badge — same shape as crash recovery.
             let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: err });
+            false
         }
     }
 }
