@@ -2,6 +2,7 @@ use std::path::Path;
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
+use crate::transcribe::cpu::check_cpu_support;
 use crate::transcribe::segment::Segment;
 
 pub struct Transcriber {
@@ -10,6 +11,7 @@ pub struct Transcriber {
 
 impl Transcriber {
     pub fn new(model_path: &Path) -> Result<Self, String> {
+        check_cpu_support()?;
         let ctx = WhisperContext::new_with_params(
             model_path.to_str().ok_or("Invalid model path")?,
             WhisperContextParameters::default(),
