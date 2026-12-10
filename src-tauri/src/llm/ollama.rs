@@ -97,10 +97,20 @@ pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<Strin
         .send()
         .map_err(|e| format!("Failed to reach Ollama: {}", e))?;
     let status = response.status();
-    let body = parse_json(response)?;
+    parse_chat_response(status, &parse_json(response)?)
+}
+
+/// The answer's text. An answer stopped by the length cap is an error, not a
+/// summary: saving it would keep a summary that ends mid-sentence.
+fn parse_chat_response(status: reqwest::StatusCode, body: &Value) -> Result<String, String> {
     if !status.is_success() {
         let detail = body["error"].as_str().unwrap_or("no details");
         return Err(format!("Ollama failed ({status}): {detail}"));
+    }
+    if body["done_reason"] == "length" {
+        return Err(format!(
+            "The model did not finish the summary within {ANSWER_TOKENS} tokens"
+        ));
     }
     body["message"]["content"]
         .as_str()
@@ -265,6 +275,16 @@ mod tests {
         let (base, _requests) = serve(vec![(404, r#"{"error":"model 'x' not found"}"#)]);
         let error = chat(&base, "x", "p", 4096).unwrap_err();
         assert!(error.contains("model 'x' not found"), "{error}");
+    }
+
+    #[test]
+    fn chat_refuses_an_answer_cut_off_by_the_length_cap() {
+        let (base, _requests) = serve(vec![(
+            200,
+            r#"{"message":{"role":"assistant","content":"metade de um"},"done":true,"done_reason":"length"}"#,
+        )]);
+        let error = chat(&base, "m", "p", 4096).unwrap_err();
+        assert!(error.contains("1024"), "{error}");
     }
 
     const QWEN_SHOW: &str =

@@ -4,7 +4,7 @@
     import { t } from "./i18n.js";
     import ExportMenu from "./ExportMenu.svelte";
     import { findMatches, splitHighlighted } from "./highlight.js";
-    import { summaryButton, summaryErrorKey } from "./aiStatus.js";
+    import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
 
     let { transcription, onBack, highlight = "" } = $props();
@@ -33,8 +33,6 @@
         root?.querySelector("mark")?.scrollIntoView({ block: "center" });
     });
 
-    onMount(loadAiStatus);
-
     async function loadAiStatus() {
         try {
             aiStatus = await invoke("ai_status");
@@ -44,9 +42,15 @@
         }
     }
 
+    // Runs on mount and again whenever the AI settings are saved, from this
+    // view's modal or the header's.
+    $effect(() => {
+        $aiSettingsVersion;
+        loadAiStatus();
+    });
+
     function closeAiSettings() {
         showAiSettings = false;
-        loadAiStatus();
     }
 
     function onSummarizeClick() {

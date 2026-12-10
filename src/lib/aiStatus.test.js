@@ -57,3 +57,14 @@ describe("translations", () => {
         for (const key of keys) expect(translations[lang][key], key).toBeTruthy();
     });
 });
+
+describe("aiSettingsVersion", () => {
+    it("changes every time the AI settings are saved", async () => {
+        const { get } = await import("svelte/store");
+        const { aiSettingsVersion, aiSettingsSaved } = await import("./aiStatus.js");
+        const before = get(aiSettingsVersion);
+        aiSettingsSaved();
+        aiSettingsSaved();
+        expect(get(aiSettingsVersion)).toBe(before + 2);
+    });
+});

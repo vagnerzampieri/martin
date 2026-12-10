@@ -1,5 +1,17 @@
 // Maps the backend's AI status to what the summary button does.
 
+import { writable } from "svelte/store";
+
+/**
+ * Bumped whenever the AI settings are saved, wherever the modal was opened,
+ * so every view showing a summary button checks the status again.
+ */
+export const aiSettingsVersion = writable(0);
+
+export function aiSettingsSaved() {
+    aiSettingsVersion.update((version) => version + 1);
+}
+
 const CHOOSE_KEY = "aiChooseFirst";
 
 /** @param {string} code */

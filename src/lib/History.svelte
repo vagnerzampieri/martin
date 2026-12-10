@@ -6,7 +6,7 @@
     import ExportMenu from "./ExportMenu.svelte";
     import { queryWords, splitSnippet } from "./highlight.js";
     import { keepLatest } from "./keepLatest.js";
-    import { summaryButton, summaryErrorKey } from "./aiStatus.js";
+    import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
 
     let { onSelect, initialQuery = "" } = $props();
@@ -77,7 +77,6 @@
         }
         loading = false;
 
-        await loadAiStatus();
     });
 
     async function loadAiStatus() {
@@ -89,9 +88,15 @@
         }
     }
 
+    // Runs on mount and again whenever the AI settings are saved, from this
+    // view's modal or the header's.
+    $effect(() => {
+        $aiSettingsVersion;
+        loadAiStatus();
+    });
+
     function closeAiSettings() {
         showAiSettings = false;
-        loadAiStatus();
     }
 
     /** @param {number} id */

@@ -2,6 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { onMount } from "svelte";
     import { t } from "./i18n.js";
+    import { aiSettingsSaved } from "./aiStatus.js";
 
     let { onClose } = $props();
 
@@ -45,6 +46,7 @@
                 backend,
                 ollamaModel: backend === "ollama" ? model : null,
             });
+            aiSettingsSaved();
             close();
         } catch (e) {
             error = String(e);
