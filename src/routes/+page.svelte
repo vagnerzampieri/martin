@@ -22,6 +22,7 @@
     let showPromptTemplates = $state(false);
     /** @type {object | null} */
     let selectedTranscription = $state(null);
+    let selectedId = $derived(/** @type {{ id?: number } | null} */ (selectedTranscription)?.id);
     // Kept while a search result is open, so Back returns to the same results.
     let searchQuery = $state("");
     let modelReady = $state(true);
@@ -165,11 +166,15 @@
     {:else if currentView === "history"}
         <History onSelect={showTranscription} initialQuery={searchQuery} />
     {:else if currentView === "view" && selectedTranscription}
-        <TranscriptionView
-            transcription={selectedTranscription}
-            highlight={searchQuery}
-            onBack={backToHistory}
-        />
+        <!-- A finished job can swap the open transcription; a fresh view keeps
+             one transcription's rename, title and summary off the next. -->
+        {#key selectedId}
+            <TranscriptionView
+                transcription={selectedTranscription}
+                highlight={searchQuery}
+                onBack={backToHistory}
+            />
+        {/key}
     {/if}
 </main>
 

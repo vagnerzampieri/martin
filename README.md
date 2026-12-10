@@ -53,6 +53,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
 - **AI summary** — summarize transcriptions using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
 - **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
+- **Titles** — rename any transcription from its view; optionally, turn on "Generate titles automatically" in the AI settings and the chosen backend titles each finished transcription from its first 3000 characters (off by default, since with Claude that text leaves your computer)
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
 
 ## Requirements
@@ -218,6 +219,7 @@ Build release packages with `./scripts/build-release.sh`, not `cargo tauri build
 ```
 src-tauri/src/
 ├── lib.rs              # Tauri commands, app state
+├── auto_title.rs       # Background AI title for a finished transcription (opt-in)
 ├── audio/
 │   ├── capture.rs      # Mic (cpal) + system audio (pw-record)
 │   ├── import.rs       # Decode external audio files (Symphonia) → mono WAV
@@ -225,16 +227,18 @@ src-tauri/src/
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
 │   ├── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
-│   └── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
+│   ├── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
+│   └── store/titles.rs # Auto titles setting and the rename-safe title update
 ├── dictation.rs        # Real-time mic capture + transcription loop + level/state emitter
 ├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
 ├── postprocess.rs      # Pure text normalization: voice commands, spacing, capitalization
-├── llm/                # AI summaries
+├── llm/                # AI summaries and titles
 │   ├── mod.rs          # LlmBackend: Claude CLI or Ollama
 │   ├── claude_cli.rs   # `claude -p` and the PATH lookup
 │   ├── ollama.rs       # Ollama HTTP client, context sizing
 │   ├── prompt.rs       # Template + transcript → prompt
+│   ├── title.rs        # Title prompt and cleanup of the model answer
 │   └── choice.rs       # the user's backend choice and what is installed
 ├── vad.rs              # Pure RMS-based silence detection helpers
 └── transcribe/
@@ -260,7 +264,8 @@ src/
 │   ├── FinalizeBanner.svelte # Non-modal banner for pending-file finalize
 │   ├── ModelDownload.svelte # Model download progress overlay
 │   ├── History.svelte  # Transcription list
-│   └── TranscriptionView.svelte  # View + copy + summarize with a template
+│   ├── titles.js       # Title event and rename helpers
+│   └── TranscriptionView.svelte  # View + rename + copy + summarize with a template
 └── routes/
     └── +page.svelte    # Main page (three tabs: Record / Dictation / History)
 ```

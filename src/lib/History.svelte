@@ -1,5 +1,6 @@
 <script>
     import { invoke } from "@tauri-apps/api/core";
+    import { listen } from "@tauri-apps/api/event";
     import { onMount, untrack } from "svelte";
     import { t } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
@@ -8,6 +9,7 @@
     import { keepLatest } from "./keepLatest.js";
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
+    import { applyTitle } from "./titles.js";
 
     let { onSelect, initialQuery = "" } = $props();
 
@@ -68,6 +70,24 @@
     function clearOnEscape(e) {
         if (e.key === "Escape") query = "";
     }
+
+    // An AI title can land while the list is open.
+    onMount(() => {
+        /** @type {(() => void) | null} */
+        let unlisten = null;
+        let destroyed = false;
+        listen("transcription://title", (event) => {
+            const payload = /** @type {{ id: number, title: string }} */ (event.payload);
+            transcriptions = applyTitle(transcriptions, payload);
+        }).then((stop) => {
+            if (destroyed) stop();
+            else unlisten = stop;
+        });
+        return () => {
+            destroyed = true;
+            unlisten?.();
+        };
+    });
 
     onMount(async () => {
         try {

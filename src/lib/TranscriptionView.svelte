@@ -1,5 +1,6 @@
 <script>
     import { invoke } from "@tauri-apps/api/core";
+    import { listen } from "@tauri-apps/api/event";
     import { onMount } from "svelte";
     import { t } from "./i18n.js";
     import ExportMenu from "./ExportMenu.svelte";
@@ -7,6 +8,7 @@
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
     import { pickerSelection, templatesVersion } from "./promptTemplates.js";
+    import { canSaveTitle, titleErrorKey } from "./titles.js";
 
     let { transcription, onBack, highlight = "" } = $props();
 
@@ -18,6 +20,12 @@
     /** @type {string | null} null until a summary is made in this view */
     let localSummary = $state(null);
     let summaryText = $derived(localSummary ?? transcription.summary ?? "");
+    /** @type {string | null} null until renamed or titled by the AI in this view */
+    let localTitle = $state(null);
+    let shownTitle = $derived(localTitle ?? transcription.title);
+    let editingTitle = $state(false);
+    let titleDraft = $state("");
+    let savingTitle = $state(false);
     /** @type {any} */
     let aiStatus = $state(null);
     let summaryAction = $derived(summaryButton(aiStatus));
@@ -37,7 +45,62 @@
 
     onMount(() => {
         root?.querySelector("mark")?.scrollIntoView({ block: "center" });
+
+        // The AI title can arrive minutes after this view opened.
+        /** @type {(() => void) | null} */
+        let unlisten = null;
+        let destroyed = false;
+        listen("transcription://title", (event) => {
+            const payload = /** @type {{ id: number, title: string }} */ (event.payload);
+            if (payload.id === transcription.id) localTitle = payload.title;
+        }).then((stop) => {
+            if (destroyed) stop();
+            else unlisten = stop;
+        });
+        return () => {
+            destroyed = true;
+            unlisten?.();
+        };
     });
+
+    function startRename() {
+        titleDraft = shownTitle;
+        editingTitle = true;
+    }
+
+    function cancelRename() {
+        editingTitle = false;
+    }
+
+    async function saveTitle() {
+        if (!canSaveTitle(titleDraft) || savingTitle) return;
+        savingTitle = true;
+        try {
+            error = "";
+            localTitle = await invoke("rename_transcription", {
+                id: transcription.id,
+                title: titleDraft,
+            });
+            editingTitle = false;
+        } catch (e) {
+            const key = titleErrorKey(e);
+            error = `${t("rename")}: ${key ? t(key) : e}`;
+        } finally {
+            savingTitle = false;
+        }
+    }
+
+    /** @param {KeyboardEvent} e */
+    function onTitleKeydown(e) {
+        if (e.key === "Enter") saveTitle();
+        else if (e.key === "Escape") cancelRename();
+    }
+
+    /** @param {HTMLInputElement} node */
+    function focusAndSelect(node) {
+        node.focus();
+        node.select();
+    }
 
     async function loadAiStatus() {
         try {
@@ -152,7 +215,7 @@
             >
                 {summarizing ? t("summarizing") : summaryText ? t("redoSummary") : t("summarize")}
             </button>
-            <ExportMenu transcription={{ ...transcription, summary: summaryText }} />
+            <ExportMenu transcription={{ ...transcription, title: shownTitle, summary: summaryText }} />
         </div>
     </div>
 
@@ -160,7 +223,27 @@
         <div class="error">{error}</div>
     {/if}
 
-    <h2>{transcription.title}</h2>
+    {#if editingTitle}
+        <div class="title-edit">
+            <input
+                class="title-input"
+                bind:value={titleDraft}
+                onkeydown={onTitleKeydown}
+                use:focusAndSelect
+                disabled={savingTitle}
+                aria-label={t("rename")}
+            />
+            <button class="btn-action" onclick={saveTitle} disabled={!canSaveTitle(titleDraft) || savingTitle}>
+                {t("aiSave")}
+            </button>
+            <button class="btn-action" onclick={cancelRename} disabled={savingTitle}>{t("cancel")}</button>
+        </div>
+    {:else}
+        <div class="title-row">
+            <h2>{shownTitle}</h2>
+            <button class="btn-rename" onclick={startRename}>{t("rename")}</button>
+        </div>
+    {/if}
     <p class="meta">{transcription.created_at} · {transcription.language}</p>
 
     <div class="section-header">
@@ -225,6 +308,31 @@
 
     h2 {
         margin-bottom: 4px;
+    }
+
+    .title-row,
+    .title-edit {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+
+    .title-edit {
+        margin: 16px 0 4px;
+    }
+
+    .title-input {
+        flex: 1;
+        font-size: 1.2rem;
+    }
+
+    .btn-rename {
+        background: none;
+        border: none;
+        color: var(--text-muted);
+        font-size: 0.85rem;
+        padding: 4px 8px;
+        text-decoration: underline;
     }
 
     .meta {

@@ -1,4 +1,5 @@
 mod audio;
+mod auto_title;
 mod db;
 mod dictation;
 mod global_dictation;
@@ -310,7 +311,9 @@ async fn transcribe_pending_recording(
             let _ = s.current_job.lock().map(|mut g| *g = None);
         }
 
-        finish_job(job, outcome, store_for_worker, app);
+        if finish_job(job, outcome, store_for_worker, app.clone()) {
+            auto_title::spawn_auto_title(app, job_id);
+        }
     });
 
     Ok(id)
@@ -394,8 +397,8 @@ fn load_ai_choice(state: &State<'_, AppState>) -> Result<choice::Choice, String>
     choice::load(&store)
 }
 
-/// Picks the backend the same way `ai_status` reports it, then summarizes.
-fn summarize_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
+/// Picks the backend the same way `ai_status` reports it, then sends the prompt.
+fn complete_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
     match choice::resolve(choice, &choice::detect()) {
         Resolution::Ready(backend) => backend.complete(prompt),
         Resolution::NeedsChoice => Err("needs_choice".to_string()),
@@ -432,7 +435,7 @@ async fn summarize_transcription(
     let prompt = summary_prompt(template.as_ref(), &text);
 
     let summary =
-        tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
+        tauri::async_runtime::spawn_blocking(move || complete_with_choice(&choice, &prompt))
             .await
             .map_err(|e| format!("Summary task failed: {}", e))??;
     let summary = checked_summary(summary)?;
@@ -448,6 +451,39 @@ async fn summarize_transcription(
     }
 
     Ok(summary)
+}
+
+/// A rename to nothing would leave the history with a blank row.
+fn checked_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("title_empty".to_string());
+    }
+    Ok(title.to_string())
+}
+
+#[tauri::command]
+fn rename_transcription(
+    state: State<'_, AppState>,
+    id: i64,
+    title: String,
+) -> Result<String, String> {
+    let title = checked_title(&title)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.update_title(id, &title)?;
+    Ok(title)
+}
+
+#[tauri::command]
+fn get_auto_titles(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.auto_titles_enabled()
+}
+
+#[tauri::command]
+fn set_auto_titles(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.set_auto_titles(enabled)
 }
 
 #[derive(serde::Serialize)]
@@ -752,6 +788,7 @@ async fn stop_dictation(
             "transcription://complete",
             CompletePayload { id, transcription },
         );
+        auto_title::spawn_auto_title(app_handle.clone(), id);
         return Ok(id);
     }
 
@@ -832,7 +869,9 @@ async fn stop_dictation(
             let _ = s.current_job.lock().map(|mut g| *g = None);
         }
 
-        finish_job(job, outcome, store_for_worker, app);
+        if finish_job(job, outcome, store_for_worker, app.clone()) {
+            auto_title::spawn_auto_title(app, job_id);
+        }
     });
 
     Ok(id)
@@ -1131,6 +1170,9 @@ pub fn run() {
             ai_status,
             set_ai_backend,
             summarize_transcription,
+            rename_transcription,
+            get_auto_titles,
+            set_auto_titles,
             list_prompt_templates,
             create_prompt_template,
             update_prompt_template,
@@ -1192,6 +1234,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn checked_title_trims() {
+        assert_eq!(checked_title("  Planejamento  ").unwrap(), "Planejamento");
+    }
+
+    #[test]
+    fn checked_title_rejects_blank() {
+        assert_eq!(checked_title(" \t ").unwrap_err(), "title_empty");
+    }
 
     #[test]
     fn write_export_writes_the_contents() {
