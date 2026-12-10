@@ -36,7 +36,7 @@ Today the summary is the only AI feature. Chat (#6), auto titles (#5) and prompt
 - Verified locally (Ollama 0.23.4, qwen2.5:1.5b): a prompt longer than `num_ctx` is **silently truncated from the start** — the HTTP response is a normal success and the only trace is a server-side WARN (`truncating input prompt limit=2048 prompt=11938 keep=4`). This is why Martin must refuse instead of sending a capped request.
 - Verified locally: `POST /api/show {"model": …}` returns `model_info["general.architecture"]` (e.g. `qwen2`) and `model_info["qwen2.context_length"]` (32768).
 - Verified locally: Portuguese text ran at ~3.0 characters per token (36 k chars → 11 938 tokens), so `chars / 3` is a close estimate; the 1024-token answer margin absorbs the error.
-- `reqwest::blocking` has a 30 s default timeout; CPU inference over a long transcript takes minutes, so the chat request sets its own timeout.
+- `reqwest::blocking` has a 30 s default timeout. Measured on the dev machine (Homebrew Ollama, CPU only): ~7 prompt tokens/s and ~5 generated tokens/s, so a one-hour transcript takes tens of minutes. The chat request therefore has no overall timeout (only a 1 s connect timeout) and caps the answer with `num_predict` = the 1024 tokens reserved for it; without the cap a small model was seen generating for 18 minutes on a one-line question.
 - The `settings` key/value table already exists (`Store::get_setting` / `set_setting`).
 
 ## Approaches considered
@@ -58,7 +58,7 @@ Replaces `summarize.rs` (the PATH lookup and `build_prompt` move with it).
 - Ollama client against a base URL (production: `http://127.0.0.1:11434`; tests: a fake server):
   - `list_models(base) -> Option<Vec<String>>` — `GET /api/tags`, 1 s timeout; `None` when unreachable.
   - `context_length(base, model) -> Option<u32>` — `POST /api/show`, read `model_info["<arch>.context_length"]`; `None` if absent.
-  - `chat(base, model, prompt, num_ctx) -> Result<String, String>` — `POST /api/chat`, `stream:false`, one `user` message, `options.num_ctx`, 15 min timeout. Non-2xx → error carrying Ollama's `error` field.
+  - `chat(base, model, prompt, num_ctx) -> Result<String, String>` — `POST /api/chat`, `stream:false`, one `user` message, `options.num_ctx` and `options.num_predict` (1024), no overall timeout. Non-2xx → error carrying Ollama's `error` field.
 - Context sizing (pure, tested): estimate tokens as `prompt.chars() / 3`, plus 1024 for the answer, rounded up to a multiple of 1024, never below 4096. `num_ctx` is the estimate itself, never the model's maximum, so a 128k-context model on a short meeting does not reserve a huge window (memory and speed on CPU). The ceiling is the model's `context_length` when `/api/show` reports it, else 32768 (builder's call: a conservative default when metadata lacks the key). If the estimate exceeds the ceiling, `complete` returns an error ("transcription too long for this model") instead of calling chat — in both cases, never a capped request, because a capped window drops the start of the prompt.
 
 ### Choice and availability

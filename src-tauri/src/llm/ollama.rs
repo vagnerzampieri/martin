@@ -9,14 +9,17 @@ pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434";
 pub const UNKNOWN_CONTEXT_CEILING: u32 = 32768;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// CPU inference over a long transcript takes minutes.
-const CHAT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Room left in the context for the answer, and the cap on its length: without
+/// a cap a small model can keep generating long after it should have stopped.
 const ANSWER_TOKENS: u32 = 1024;
 const MIN_CONTEXT: u32 = 4096;
 
-fn client(timeout: Duration) -> Result<Client, String> {
+/// `timeout` bounds the whole request; `None` waits as long as Ollama keeps
+/// the connection open.
+fn client(timeout: Option<Duration>) -> Result<Client, String> {
     // Ollama is on localhost: a proxy from the environment must not intercept it.
     Client::builder()
+        .connect_timeout(PROBE_TIMEOUT)
         .timeout(timeout)
         .no_proxy()
         .build()
@@ -32,7 +35,7 @@ fn parse_json(response: Response) -> Result<Value, String> {
 
 /// Installed model names, in Ollama's order; `None` when Ollama is not reachable.
 pub fn list_models(base: &str) -> Option<Vec<String>> {
-    let response = client(PROBE_TIMEOUT)
+    let response = client(Some(PROBE_TIMEOUT))
         .ok()?
         .get(format!("{base}/api/tags"))
         .send()
@@ -47,7 +50,7 @@ pub fn list_models(base: &str) -> Option<Vec<String>> {
 
 /// The model's maximum context in tokens, when its metadata reports one.
 pub fn context_length(base: &str, model: &str) -> Option<u32> {
-    let response = client(PROBE_TIMEOUT)
+    let response = client(Some(PROBE_TIMEOUT))
         .ok()?
         .post(format!("{base}/api/show"))
         .body(json!({ "model": model }).to_string())
@@ -83,9 +86,12 @@ pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<Strin
         "model": model,
         "messages": [{ "role": "user", "content": prompt }],
         "stream": false,
-        "options": { "num_ctx": num_ctx },
+        "options": { "num_ctx": num_ctx, "num_predict": ANSWER_TOKENS },
     });
-    let response = client(CHAT_TIMEOUT)?
+    // No overall timeout: on a CPU-only machine reading a one-hour transcript
+    // alone takes tens of minutes (measured ~7 prompt tokens/s), and a fixed
+    // limit would fail every long summary there.
+    let response = client(None)?
         .post(format!("{base}/api/chat"))
         .body(request.to_string())
         .send()
@@ -249,6 +255,7 @@ mod tests {
         assert_eq!(sent["model"], "m");
         assert_eq!(sent["stream"], false);
         assert_eq!(sent["options"]["num_ctx"], 6144);
+        assert_eq!(sent["options"]["num_predict"], 1024);
         assert_eq!(sent["messages"][0]["role"], "user");
         assert_eq!(sent["messages"][0]["content"], "o prompt");
     }
@@ -295,5 +302,16 @@ mod tests {
         requests.recv().unwrap();
         let (_, body) = requests.recv().unwrap();
         assert_eq!(json(&body)["options"]["num_ctx"], 21504);
+    }
+
+    #[test]
+    #[ignore = "needs a running Ollama with qwen2.5:1.5b"]
+    fn real_ollama_summarizes_portuguese() {
+        let prompt = crate::llm::build_prompt(
+            "Alice disse que o orçamento fecha em março. Bob vai revisar os contratos.",
+        );
+        let summary = complete(DEFAULT_BASE, "qwen2.5:1.5b", &prompt).unwrap();
+        assert!(!summary.is_empty());
+        println!("{summary}");
     }
 }
