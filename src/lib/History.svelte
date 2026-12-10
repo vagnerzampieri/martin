@@ -23,6 +23,9 @@
     let hits = $state(null);
     let searchFailure = $state("");
     let searching = $derived(queryWords(query).length > 0);
+    // Coming back from a result: show nothing until that search answers,
+    // instead of flashing the full list, and don't wait for the debounce.
+    let restoring = $state(untrack(() => queryWords(initialQuery).length > 0));
 
     const searchTranscriptions = keepLatest((/** @type {string} */ q) =>
         invoke("search_transcriptions", { query: q })
@@ -32,11 +35,13 @@
         const q = query;
         if (queryWords(q).length === 0) {
             searchTranscriptions.cancel();
+            restoring = false;
             hits = null;
             searchFailure = "";
             return;
         }
-        const timer = setTimeout(() => runSearch(q), 200);
+        const delay = untrack(() => restoring) ? 0 : 200;
+        const timer = setTimeout(() => runSearch(q), delay);
         return () => clearTimeout(timer);
     });
 
@@ -49,6 +54,8 @@
             searchFailure = "";
         } catch (e) {
             searchFailure = `${t("searchError")}: ${e}`;
+        } finally {
+            restoring = false;
         }
     }
 
@@ -134,6 +141,8 @@
                 {/each}
             </ul>
         {/if}
+    {:else if restoring}
+        <!-- the restored search is on its way -->
     {:else if loading}
         <p class="muted">{t("loading")}</p>
     {:else if transcriptions.length === 0}
