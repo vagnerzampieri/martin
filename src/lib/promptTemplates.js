@@ -55,3 +55,16 @@ export function deleteClick(armedId, clickedId) {
     if (armedId === clickedId) return { armedId: null, remove: true };
     return { armedId: clickedId, remove: false };
 }
+
+/**
+ * Whether the templates form holds text that closing the modal would lose:
+ * any text in a new template, or a change to the one being edited.
+ * @param {{ editingId: number | null, name: string, prompt: string }} form
+ * @param {Array<{ id: number, name: string, prompt: string }>} templates
+ * @returns {boolean}
+ */
+export function hasUnsavedChanges(form, templates) {
+    if (form.editingId === null) return Boolean(form.name.trim() || form.prompt.trim());
+    const saved = templates.find((template) => template.id === form.editingId);
+    return !saved || saved.name !== form.name || saved.prompt !== form.prompt;
+}

@@ -410,6 +410,14 @@ fn summary_prompt(template: Option<&PromptTemplate>, text: &str) -> String {
     render(template, text)
 }
 
+/// A blank answer would replace a good summary with nothing, so it is an error.
+fn checked_summary(summary: String) -> Result<String, String> {
+    if summary.trim().is_empty() {
+        return Err("empty_summary".to_string());
+    }
+    Ok(summary)
+}
+
 #[tauri::command]
 async fn summarize_transcription(
     state: State<'_, AppState>,
@@ -427,11 +435,16 @@ async fn summarize_transcription(
         tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
             .await
             .map_err(|e| format!("Summary task failed: {}", e))??;
+    let summary = checked_summary(summary)?;
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.save_summary(id, &summary)?;
+    // The summary is already saved, so failing to remember the template must
+    // not turn this into an error the view would show instead of the summary.
     if let Some(template) = template {
-        store.remember_summary_template(template.id)?;
+        if let Err(e) = store.remember_summary_template(template.id) {
+            eprintln!("[martin] summarize_transcription: remember template: {}", e);
+        }
     }
 
     Ok(summary)
@@ -1152,6 +1165,22 @@ mod tests {
         };
 
         assert_eq!(summary_prompt(Some(&template), "texto"), "Ata: texto");
+    }
+
+    #[test]
+    fn blank_summary_is_rejected() {
+        assert_eq!(
+            checked_summary(" \n ".to_string()),
+            Err("empty_summary".to_string())
+        );
+    }
+
+    #[test]
+    fn non_blank_summary_passes() {
+        assert_eq!(
+            checked_summary("Resumo".to_string()),
+            Ok("Resumo".to_string())
+        );
     }
 
     #[test]

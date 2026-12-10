@@ -2,7 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { onMount, tick } from "svelte";
     import { t } from "./i18n.js";
-    import { deleteClick, templateErrorKey, templatesChanged } from "./promptTemplates.js";
+    import { deleteClick, hasUnsavedChanges, templateErrorKey, templatesChanged } from "./promptTemplates.js";
 
     /** @typedef {{ id: number, name: string, prompt: string }} PromptTemplate */
 
@@ -48,6 +48,16 @@
     function close() {
         lastFocused?.focus?.();
         onClose?.();
+    }
+
+    // Esc and a click outside are easy to hit by accident, so they keep a
+    // draft open; the Close button is the deliberate way to discard it.
+    function closeUnlessDraft() {
+        if (hasUnsavedChanges({ editingId, name, prompt }, templates)) {
+            error = t("templateUnsavedChanges");
+            return;
+        }
+        close();
     }
 
     function startNew() {
@@ -103,7 +113,7 @@
 
     /** @param {KeyboardEvent} e */
     function onWindowKeydown(e) {
-        if (e.key === "Escape") close();
+        if (e.key === "Escape") closeUnlessDraft();
     }
 </script>
 
@@ -112,7 +122,7 @@
 <div
     class="overlay"
     role="presentation"
-    onclick={(e) => e.target === e.currentTarget && close()}
+    onclick={(e) => e.target === e.currentTarget && closeUnlessDraft()}
 >
     <div class="modal" role="dialog" aria-modal="true" aria-label={t("promptTemplates")}>
         <header>

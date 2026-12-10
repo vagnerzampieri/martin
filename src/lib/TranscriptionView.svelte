@@ -15,8 +15,9 @@
     let summaryCopied = $state(false);
     let summaryCopyFailed = $state(false);
     let summarizing = $state(false);
-    let localSummary = $state("");
-    let summaryText = $derived(localSummary || transcription.summary || "");
+    /** @type {string | null} null until a summary is made in this view */
+    let localSummary = $state(null);
+    let summaryText = $derived(localSummary ?? transcription.summary ?? "");
     /** @type {any} */
     let aiStatus = $state(null);
     let summaryAction = $derived(summaryButton(aiStatus));

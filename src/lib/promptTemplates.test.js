@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { get } from "svelte/store";
-import { deleteClick, pickerSelection, templateErrorKey, templatesChanged, templatesVersion } from "./promptTemplates.js";
+import { deleteClick, hasUnsavedChanges, pickerSelection, templateErrorKey, templatesChanged, templatesVersion } from "./promptTemplates.js";
 
 describe("templateErrorKey", () => {
     it.each([
@@ -59,5 +59,25 @@ describe("deleteClick", () => {
 
     it("moves the arming to another template without deleting", () => {
         expect(deleteClick(3, 4)).toEqual({ armedId: 4, remove: false });
+    });
+});
+
+describe("hasUnsavedChanges", () => {
+    const templates = [{ id: 1, name: "Ata", prompt: "Faça a ata" }];
+
+    it("is false for an untouched new-template form", () => {
+        expect(hasUnsavedChanges({ editingId: null, name: " ", prompt: "" }, templates)).toBe(false);
+    });
+
+    it("is true once a new template has text", () => {
+        expect(hasUnsavedChanges({ editingId: null, name: "", prompt: "Liste" }, templates)).toBe(true);
+    });
+
+    it("is false while an edited template matches what is saved", () => {
+        expect(hasUnsavedChanges({ editingId: 1, name: "Ata", prompt: "Faça a ata" }, templates)).toBe(false);
+    });
+
+    it("is true when an edited template differs from what is saved", () => {
+        expect(hasUnsavedChanges({ editingId: 1, name: "Ata", prompt: "Faça a ata já" }, templates)).toBe(true);
     });
 });
