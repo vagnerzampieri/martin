@@ -1,5 +1,8 @@
 use std::path::Path;
+
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+use crate::transcribe::segment::Segment;
 
 pub struct Transcriber {
     ctx: WhisperContext,
@@ -121,7 +124,8 @@ impl Transcriber {
     /// observing an abort flag. Caller closures must be `Send + 'static`.
     ///
     /// - `on_progress` is called with whisper's internal progress (0-100).
-    /// - `on_segment` is called with each new segment text as it is produced.
+    /// - `on_segment` is called with each new segment, with its timestamps,
+    ///   as it is produced.
     /// - `should_abort` is polled by whisper periodically; returning true
     ///   aborts inference cleanly.
     // Wired in by Task 8 (run_finalize_dictation).
@@ -137,7 +141,7 @@ impl Transcriber {
     ) -> Result<String, String>
     where
         P: FnMut(i32) + Send + 'static,
-        S: FnMut(&str) + Send + 'static,
+        S: FnMut(Segment) + Send + 'static,
         A: FnMut() -> bool + Send + 'static,
     {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -156,7 +160,11 @@ impl Transcriber {
 
         params.set_progress_callback_safe(on_progress);
         params.set_segment_callback_safe_lossy(move |data: whisper_rs::SegmentCallbackData| {
-            on_segment(&data.text);
+            on_segment(Segment::from_whisper(
+                data.start_timestamp,
+                data.end_timestamp,
+                &data.text,
+            ));
         });
         params.set_abort_callback_safe(should_abort);
 
@@ -422,7 +430,7 @@ mod tests {
                 "pt",
                 Some("PipeWire, Tauri"),
                 |_p: i32| {},
-                |_seg: &str| {},
+                |_seg: Segment| {},
                 || false,
             );
         }

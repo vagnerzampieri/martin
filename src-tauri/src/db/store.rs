@@ -2,6 +2,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
+use crate::transcribe::segment::Segment;
+
 #[derive(Debug, Serialize, Clone)]
 pub struct Transcription {
     pub id: i64,
@@ -36,6 +38,9 @@ impl Store {
             .map_err(|e| format!("Failed to set WAL mode: {}", e))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| format!("Failed to set synchronous mode: {}", e))?;
+        // SQLite ignores ON DELETE CASCADE unless this is on, per connection.
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| format!("Failed to enable foreign keys: {}", e))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS transcriptions (
@@ -99,7 +104,72 @@ impl Store {
             Err(e) => return Err(format!("Failed to add audio_path column: {}", e)),
         }
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS transcription_segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transcription_id INTEGER NOT NULL REFERENCES transcriptions(id) ON DELETE CASCADE,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                speaker TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_transcription_segments_transcription_id
+                ON transcription_segments(transcription_id);",
+        )
+        .map_err(|e| format!("Failed to create transcription_segments table: {}", e))?;
+
         Ok(Self { conn })
+    }
+
+    /// Writes the final text, its segments and the `complete` status
+    /// atomically. Segments already stored for `id` are replaced.
+    pub fn complete_with_segments(
+        &self,
+        id: i64,
+        text: &str,
+        duration_secs: f64,
+        segments: &[Segment],
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start transaction: {}", e))?;
+        let affected = tx
+            .execute(
+                "UPDATE transcriptions SET text = ?1, duration_secs = ?2, status = 'complete' WHERE id = ?3",
+                params![text, duration_secs, id],
+            )
+            .map_err(|e| format!("Failed to complete transcription: {}", e))?;
+        if affected == 0 {
+            return Err(format!("Transcription with id {} not found", id));
+        }
+        replace_segments(&tx, id, segments)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit transcription: {}", e))
+    }
+
+    // Read by the export (#2) and speaker (#3) features; tests use it today.
+    #[allow(dead_code)]
+    pub fn list_segments(&self, transcription_id: i64) -> Result<Vec<Segment>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT start_ms, end_ms, text FROM transcription_segments
+                 WHERE transcription_id = ?1 ORDER BY start_ms, id",
+            )
+            .map_err(|e| format!("Failed to prepare segment query: {}", e))?;
+        let rows = stmt
+            .query_map(params![transcription_id], |r| {
+                Ok(Segment {
+                    start_ms: r.get(0)?,
+                    end_ms: r.get(1)?,
+                    text: r.get(2)?,
+                })
+            })
+            .map_err(|e| format!("Failed to list segments: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read segment: {}", e));
+        rows
     }
 
     #[allow(dead_code)]
@@ -409,6 +479,29 @@ impl Store {
             .map_err(|e| format!("Failed to write setting '{}': {}", key, e))?;
         Ok(())
     }
+}
+
+fn replace_segments(
+    tx: &rusqlite::Transaction,
+    transcription_id: i64,
+    segments: &[Segment],
+) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM transcription_segments WHERE transcription_id = ?1",
+        params![transcription_id],
+    )
+    .map_err(|e| format!("Failed to clear segments: {}", e))?;
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO transcription_segments (transcription_id, start_ms, end_ms, text) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| format!("Failed to prepare segment insert: {}", e))?;
+    for s in segments {
+        insert
+            .execute(params![transcription_id, s.start_ms, s.end_ms, s.text])
+            .map_err(|e| format!("Failed to save segment: {}", e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1004,5 +1097,133 @@ mod tests {
 
         let store = Store::new(&path).expect("second open");
         assert_eq!(store.get_setting("k").unwrap(), Some("v".into()));
+    }
+
+    fn seg(start_ms: i64, end_ms: i64, text: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    fn segment_rows(store: &Store, id: i64) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM transcription_segments WHERE transcription_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .expect("count segments")
+    }
+
+    #[test]
+    fn complete_with_segments_stores_text_status_and_segments() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let segments = [seg(0, 1500, "Olá"), seg(1500, 3000, "mundo.")];
+
+        store
+            .complete_with_segments(id, "Olá mundo.", 3.0, &segments)
+            .unwrap();
+
+        let t = store.get(id).unwrap();
+        assert_eq!(t.text, "Olá mundo.");
+        assert_eq!(t.status, "complete");
+        assert_eq!(t.duration_secs, 3.0);
+        assert_eq!(store.list_segments(id).unwrap(), segments.to_vec());
+    }
+
+    #[test]
+    fn complete_with_segments_replaces_previous_segments() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        store
+            .complete_with_segments(id, "a b", 2.0, &[seg(0, 1000, "a"), seg(1000, 2000, "b")])
+            .unwrap();
+
+        store
+            .complete_with_segments(id, "c", 1.0, &[seg(0, 1000, "c")])
+            .unwrap();
+
+        assert_eq!(store.list_segments(id).unwrap(), vec![seg(0, 1000, "c")]);
+    }
+
+    #[test]
+    fn complete_with_segments_rejects_an_unknown_transcription() {
+        let (store, _temp_file) = create_temp_store();
+
+        let result = store.complete_with_segments(999, "x", 1.0, &[seg(0, 1000, "x")]);
+
+        assert!(result.is_err());
+        let total: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM transcription_segments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn deleting_transcription_deletes_its_segments() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        store
+            .complete_with_segments(id, "a", 1.0, &[seg(0, 1000, "a")])
+            .unwrap();
+
+        store.delete(id).unwrap();
+
+        assert_eq!(segment_rows(&store, id), 0);
+    }
+
+    #[test]
+    fn transcription_without_segments_lists_empty() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.save("Antiga", "texto", "pt", 1.0).unwrap();
+
+        assert!(store.list_segments(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrade_from_previous_schema_keeps_rows() {
+        let temp_file = NamedTempFile::new().expect("temp file");
+        let path = temp_file.path().to_path_buf();
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open raw");
+            conn.execute(
+                "CREATE TABLE transcriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT 'pt',
+                    duration_secs REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    summary TEXT,
+                    status TEXT NOT NULL DEFAULT 'complete',
+                    audio_path TEXT
+                )",
+                [],
+            )
+            .expect("create previous schema");
+            conn.execute(
+                "INSERT INTO transcriptions (title, text) VALUES ('old', 'texto antigo')",
+                [],
+            )
+            .expect("seed");
+        }
+
+        let store = Store::new(&path).expect("upgrade open");
+
+        let old = store.get(1).unwrap();
+        assert_eq!(old.text, "texto antigo");
+        assert!(store.list_segments(1).unwrap().is_empty());
+        let fk: i64 = store
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
     }
 }
