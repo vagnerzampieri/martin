@@ -30,3 +30,15 @@ export function templateErrorKey(error) {
     if (typeof error !== "string") return null;
     return Object.hasOwn(ERROR_KEYS, error) ? ERROR_KEYS[error] : null;
 }
+
+/**
+ * Which template the summary picker shows after its list (re)loads: the
+ * user's current pick while it exists, else the one the backend would use.
+ * @param {number | null} currentId
+ * @param {{ templates: Array<{ id: number }>, selected_id: number | null }} list
+ * @returns {number | null}
+ */
+export function pickerSelection(currentId, list) {
+    if (list.templates.some((template) => template.id === currentId)) return currentId;
+    return list.selected_id;
+}

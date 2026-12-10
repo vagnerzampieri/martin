@@ -51,7 +51,8 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Transcription history** — browse, view, copy, and delete past transcriptions
 - **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
 - **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
-- **AI summary** — summarize transcriptions with key points using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
+- **AI summary** — summarize transcriptions using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
+- **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
 
 ## Requirements
@@ -223,7 +224,8 @@ src-tauri/src/
 │   ├── mix.rs          # WAV mixing (mic + system → single file)
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
-│   └── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
+│   ├── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
+│   └── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
 ├── dictation.rs        # Real-time mic capture + transcription loop + level/state emitter
 ├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
@@ -232,6 +234,7 @@ src-tauri/src/
 │   ├── mod.rs          # LlmBackend: Claude CLI or Ollama
 │   ├── claude_cli.rs   # `claude -p` and the PATH lookup
 │   ├── ollama.rs       # Ollama HTTP client, context sizing
+│   ├── prompt.rs       # Template + transcript → prompt
 │   └── choice.rs       # the user's backend choice and what is installed
 ├── vad.rs              # Pure RMS-based silence detection helpers
 └── transcribe/
@@ -251,12 +254,13 @@ src/
 │   ├── Dictation.svelte # Real-time dictation with state/level/provisional UI
 │   ├── GlobalDictationToggle.svelte # Global dictation switch + status
 │   ├── Glossary.svelte # Glossary modal
+│   ├── PromptTemplates.svelte # Prompt templates modal
 │   ├── VuMeter.svelte  # Audio-level meter component
 │   ├── FinalizingProgress.svelte # Modal progress overlay (dictation finalize)
 │   ├── FinalizeBanner.svelte # Non-modal banner for pending-file finalize
 │   ├── ModelDownload.svelte # Model download progress overlay
 │   ├── History.svelte  # Transcription list
-│   └── TranscriptionView.svelte  # View + copy + summarize
+│   └── TranscriptionView.svelte  # View + copy + summarize with a template
 └── routes/
     └── +page.svelte    # Main page (three tabs: Record / Dictation / History)
 ```
