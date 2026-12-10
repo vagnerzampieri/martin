@@ -334,12 +334,25 @@ fn list_segments(state: State<'_, AppState>, id: i64) -> Result<Vec<Segment>, St
 }
 
 #[tauri::command]
-fn write_export_file(path: String, contents: String) -> Result<(), String> {
-    write_export(Path::new(&path), &contents)
+fn write_export_file(path: String, contents: String, overwrite: bool) -> Result<(), String> {
+    write_export(Path::new(&path), &contents, overwrite)
 }
 
-fn write_export(path: &Path, contents: &str) -> Result<(), String> {
-    std::fs::write(path, contents).map_err(|e| format!("Could not write {}: {}", path.display(), e))
+/// `overwrite` is false when the frontend appended the extension itself: the
+/// save dialog never asked the user about that file name, so it must not
+/// replace an existing file.
+fn write_export(path: &Path, contents: &str, overwrite: bool) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    options
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, contents.as_bytes()))
+        .map_err(|e| format!("Could not write {}: {}", path.display(), e))
 }
 
 #[tauri::command]
@@ -1037,15 +1050,32 @@ mod tests {
     fn write_export_writes_the_contents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.md");
-        write_export(&path, "# Hi\n").unwrap();
+        write_export(&path, "# Hi\n", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Hi\n");
+    }
+
+    #[test]
+    fn write_export_without_overwrite_keeps_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "old").unwrap();
+        assert!(write_export(&path, "new", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn write_export_without_overwrite_creates_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        write_export(&path, "new", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
 
     #[test]
     fn write_export_reports_a_missing_folder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing").join("out.md");
-        let err = write_export(&path, "x").unwrap_err();
+        let err = write_export(&path, "x", true).unwrap_err();
         assert!(err.contains("out.md"), "{err}");
     }
 }

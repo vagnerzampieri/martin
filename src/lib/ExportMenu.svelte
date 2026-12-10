@@ -49,7 +49,9 @@
             });
             if (!path) return;
             const contents = await contentsFor(format);
-            await invoke("write_export_file", { path: ensureExtension(path, format), contents });
+            const target = ensureExtension(path, format);
+            // The dialog confirmed overwriting `path`, not a name we extended ourselves.
+            await invoke("write_export_file", { path: target, contents, overwrite: target === path });
             showOutcome("done");
         } catch (e) {
             failure = e instanceof Error ? e.message : String(e);

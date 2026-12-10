@@ -72,7 +72,7 @@
                     {summarizing ? t("summarizing") : t("summarize")}
                 </button>
             {/if}
-            <ExportMenu {transcription} />
+            <ExportMenu transcription={{ ...transcription, summary: summaryText }} />
         </div>
     </div>
 
