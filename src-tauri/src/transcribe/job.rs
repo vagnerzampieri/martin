@@ -301,8 +301,8 @@ pub fn run_finalize_dictation(
             FinalizeOutcome::Cancelled
         }
         Err(e) => {
-            // Whisper failure (commonly error -6 = encode/memory pressure on
-            // slow machines). If we already have accumulated text — either
+            // Whisper failure (for example a failed allocation in the
+            // encoder). If we already have accumulated text — either
             // from segments produced before the failure OR from the prefix we
             // started with — complete with that text. Losing the un-transcribed
             // tail is strictly better than discarding the whole dictation.
