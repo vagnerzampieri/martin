@@ -40,6 +40,7 @@ const REASON_CODES = ["claude_missing", "ollama_not_running", "model_missing", "
  */
 export function summaryErrorKey(error) {
     if (error === "needs_choice") return CHOOSE_KEY;
+    if (error === "empty_summary") return "summaryEmpty";
     if (typeof error === "string" && REASON_CODES.includes(error)) return reasonKey(error);
     return null;
 }

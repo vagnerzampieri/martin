@@ -39,6 +39,10 @@ describe("summaryErrorKey", () => {
         expect(summaryErrorKey("needs_choice")).toBe("aiChooseFirst");
     });
 
+    it("maps an empty answer from the model to its message key", () => {
+        expect(summaryErrorKey("empty_summary")).toBe("summaryEmpty");
+    });
+
     it("leaves any other error alone", () => {
         expect(summaryErrorKey("Ollama failed (500): boom")).toBeNull();
     });
@@ -51,6 +55,7 @@ describe("translations", () => {
         "aiReason_ollama_not_running",
         "aiReason_model_missing",
         "aiReason_no_backend",
+        "summaryEmpty",
     ];
 
     it.each(["pt", "en"])("has every AI reason message in %s", (lang) => {

@@ -14,10 +14,12 @@
     import { recordingState } from "../lib/recordingState.js";
     import Glossary from "../lib/Glossary.svelte";
     import AiSettings from "../lib/AiSettings.svelte";
+    import PromptTemplates from "../lib/PromptTemplates.svelte";
 
     let currentView = $state("recorder");
     let showGlossary = $state(false);
     let showAiSettings = $state(false);
+    let showPromptTemplates = $state(false);
     /** @type {object | null} */
     let selectedTranscription = $state(null);
     // Kept while a search result is open, so Back returns to the same results.
@@ -109,6 +111,9 @@
     {#if showAiSettings}
         <AiSettings onClose={() => (showAiSettings = false)} />
     {/if}
+    {#if showPromptTemplates}
+        <PromptTemplates onClose={() => (showPromptTemplates = false)} />
+    {/if}
     {#if cpuError}
         <div class="cpu-error" role="alert">
             {t("cpuUnsupported")} ({cpuError})
@@ -146,6 +151,9 @@
             </button>
             <button onclick={() => (showAiSettings = true)}>
                 {t("aiSettings")}
+            </button>
+            <button onclick={() => (showPromptTemplates = true)}>
+                {t("promptTemplates")}
             </button>
         </nav>
     </header>

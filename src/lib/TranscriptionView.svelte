@@ -6,6 +6,7 @@
     import { findMatches, splitHighlighted } from "./highlight.js";
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
+    import { pickerSelection, templatesVersion } from "./promptTemplates.js";
 
     let { transcription, onBack, highlight = "" } = $props();
 
@@ -14,12 +15,17 @@
     let summaryCopied = $state(false);
     let summaryCopyFailed = $state(false);
     let summarizing = $state(false);
-    let localSummary = $state("");
-    let summaryText = $derived(localSummary || transcription.summary || "");
+    /** @type {string | null} null until a summary is made in this view */
+    let localSummary = $state(null);
+    let summaryText = $derived(localSummary ?? transcription.summary ?? "");
     /** @type {any} */
     let aiStatus = $state(null);
     let summaryAction = $derived(summaryButton(aiStatus));
     let showAiSettings = $state(false);
+    /** @type {Array<{ id: number, name: string, prompt: string }>} */
+    let templates = $state([]);
+    /** @type {number | null} */
+    let selectedTemplateId = $state(null);
     let error = $state("");
     /** @type {HTMLElement | undefined} */
     let root = $state();
@@ -47,6 +53,24 @@
     $effect(() => {
         $aiSettingsVersion;
         loadAiStatus();
+    });
+
+    async function loadTemplates() {
+        try {
+            const list = await invoke("list_prompt_templates");
+            templates = list.templates;
+            selectedTemplateId = pickerSelection(selectedTemplateId, list);
+        } catch (e) {
+            console.error("Failed to load prompt templates:", e);
+            templates = [];
+            selectedTemplateId = null;
+        }
+    }
+
+    // Runs on mount and again whenever templates are saved or deleted.
+    $effect(() => {
+        $templatesVersion;
+        loadTemplates();
     });
 
     function closeAiSettings() {
@@ -86,7 +110,10 @@
         try {
             error = "";
             summarizing = true;
-            const summary = await invoke("summarize_transcription", { id: transcription.id });
+            const summary = await invoke("summarize_transcription", {
+                id: transcription.id,
+                templateId: selectedTemplateId,
+            });
             localSummary = summary;
         } catch (e) {
             const key = summaryErrorKey(e);
@@ -105,16 +132,26 @@
     <div class="header">
         <button class="btn-back" onclick={onBack}>← {t("back")}</button>
         <div class="header-actions">
-            {#if !summaryText}
-                <button
-                    class="btn-action"
-                    onclick={onSummarizeClick}
-                    disabled={summarizing || summaryAction.action === "disabled"}
-                    title={summaryAction.reasonKey ? t(summaryAction.reasonKey) : ""}
+            {#if templates.length > 0}
+                <select
+                    class="template-select"
+                    bind:value={selectedTemplateId}
+                    disabled={summarizing}
+                    aria-label={t("promptTemplates")}
                 >
-                    {summarizing ? t("summarizing") : t("summarize")}
-                </button>
+                    {#each templates as template (template.id)}
+                        <option value={template.id}>{template.name}</option>
+                    {/each}
+                </select>
             {/if}
+            <button
+                class="btn-action"
+                onclick={onSummarizeClick}
+                disabled={summarizing || summaryAction.action === "disabled"}
+                title={summaryAction.reasonKey ? t(summaryAction.reasonKey) : ""}
+            >
+                {summarizing ? t("summarizing") : summaryText ? t("redoSummary") : t("summarize")}
+            </button>
             <ExportMenu transcription={{ ...transcription, summary: summaryText }} />
         </div>
     </div>
@@ -168,6 +205,10 @@
         background: var(--primary);
         color: white;
         padding: 8px 16px;
+    }
+
+    .template-select {
+        max-width: 200px;
     }
 
     .btn-action {

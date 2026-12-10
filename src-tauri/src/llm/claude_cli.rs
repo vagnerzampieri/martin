@@ -52,10 +52,15 @@ fn executable_extensions() -> Vec<OsString> {
     vec![OsString::new()]
 }
 
+/// `--` ends the options, so a prompt that starts with "-" (a Markdown list,
+/// say) is read as the prompt and not as an unknown option.
+fn prompt_args(prompt: &str) -> [&str; 3] {
+    ["-p", "--", prompt]
+}
+
 pub fn complete(prompt: &str) -> Result<String, String> {
     let output = Command::new("claude")
-        .arg("-p")
-        .arg(prompt)
+        .args(prompt_args(prompt))
         .output()
         .map_err(|e| format!("Failed to run claude CLI: {}", e))?;
 
@@ -68,6 +73,19 @@ pub fn complete(prompt: &str) -> Result<String, String> {
         .map_err(|e| format!("Invalid UTF-8 from claude CLI: {}", e))?;
 
     Ok(summary.trim().to_string())
+}
+
+#[cfg(test)]
+mod prompt_args_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_goes_after_the_end_of_options_marker() {
+        assert_eq!(
+            prompt_args("- Liste os tópicos"),
+            ["-p", "--", "- Liste os tópicos"]
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

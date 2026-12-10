@@ -20,10 +20,10 @@ use global_dictation::shared_transcriber::{
 };
 
 use audio::capture::{finalize_recording, AudioCapture};
-use db::store::{PendingRecording, SearchHit, Store, Transcription};
+use db::store::{PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
 use dictation::DictationSession;
-use llm::build_prompt;
 use llm::choice::{self, AiStatus, Resolution};
+use llm::prompt::{render, DEFAULT_SUMMARY_PROMPT};
 use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
 use transcribe::segment::Segment;
@@ -403,24 +403,93 @@ fn summarize_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String
     }
 }
 
+/// The prompt a summary sends: the template's, or today's default when the
+/// user has no templates.
+fn summary_prompt(template: Option<&PromptTemplate>, text: &str) -> String {
+    let template = template.map_or(DEFAULT_SUMMARY_PROMPT, |t| t.prompt.as_str());
+    render(template, text)
+}
+
+/// A blank answer would replace a good summary with nothing, so it is an error.
+fn checked_summary(summary: String) -> Result<String, String> {
+    if summary.trim().is_empty() {
+        return Err("empty_summary".to_string());
+    }
+    Ok(summary)
+}
+
 #[tauri::command]
-async fn summarize_transcription(state: State<'_, AppState>, id: i64) -> Result<String, String> {
-    let text = {
+async fn summarize_transcription(
+    state: State<'_, AppState>,
+    id: i64,
+    template_id: Option<i64>,
+) -> Result<String, String> {
+    let (text, template) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.get(id)?.text
+        (store.get(id)?.text, store.summary_template(template_id)?)
     };
     let choice = load_ai_choice(&state)?;
-    let prompt = build_prompt(&text);
+    let prompt = summary_prompt(template.as_ref(), &text);
 
     let summary =
         tauri::async_runtime::spawn_blocking(move || summarize_with_choice(&choice, &prompt))
             .await
             .map_err(|e| format!("Summary task failed: {}", e))??;
+    let summary = checked_summary(summary)?;
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.save_summary(id, &summary)?;
+    // The summary is already saved, so failing to remember the template must
+    // not turn this into an error the view would show instead of the summary.
+    if let Some(template) = template {
+        if let Err(e) = store.remember_summary_template(template.id) {
+            eprintln!("[martin] summarize_transcription: remember template: {}", e);
+        }
+    }
 
     Ok(summary)
+}
+
+#[derive(serde::Serialize)]
+struct PromptTemplateList {
+    templates: Vec<PromptTemplate>,
+    selected_id: Option<i64>,
+}
+
+#[tauri::command]
+fn list_prompt_templates(state: State<'_, AppState>) -> Result<PromptTemplateList, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(PromptTemplateList {
+        templates: store.list_prompt_templates()?,
+        selected_id: store.summary_template(None)?.map(|t| t.id),
+    })
+}
+
+#[tauri::command]
+fn create_prompt_template(
+    state: State<'_, AppState>,
+    name: String,
+    prompt: String,
+) -> Result<i64, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.create_prompt_template(&name, &prompt)
+}
+
+#[tauri::command]
+fn update_prompt_template(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    prompt: String,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.update_prompt_template(id, &name, &prompt)
+}
+
+#[tauri::command]
+fn delete_prompt_template(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.delete_prompt_template(id)
 }
 
 #[tauri::command]
@@ -1062,6 +1131,10 @@ pub fn run() {
             ai_status,
             set_ai_backend,
             summarize_transcription,
+            list_prompt_templates,
+            create_prompt_template,
+            update_prompt_template,
+            delete_prompt_template,
             list_pending_recordings,
             delete_pending_recording,
             list_glossary_terms,
@@ -1083,6 +1156,41 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summary_prompt_uses_the_template() {
+        let template = PromptTemplate {
+            id: 1,
+            name: "Ata".to_string(),
+            prompt: "Ata: {transcript}".to_string(),
+        };
+
+        assert_eq!(summary_prompt(Some(&template), "texto"), "Ata: texto");
+    }
+
+    #[test]
+    fn blank_summary_is_rejected() {
+        assert_eq!(
+            checked_summary(" \n ".to_string()),
+            Err("empty_summary".to_string())
+        );
+    }
+
+    #[test]
+    fn non_blank_summary_passes() {
+        assert_eq!(
+            checked_summary("Resumo".to_string()),
+            Ok("Resumo".to_string())
+        );
+    }
+
+    #[test]
+    fn summary_prompt_without_template_is_the_default() {
+        assert_eq!(
+            summary_prompt(None, "texto"),
+            render(DEFAULT_SUMMARY_PROMPT, "texto")
+        );
+    }
+
     use super::*;
 
     #[test]

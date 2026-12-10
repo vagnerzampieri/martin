@@ -4,6 +4,9 @@ use std::path::Path;
 
 use crate::transcribe::segment::Segment;
 
+mod prompt_templates;
+pub use prompt_templates::PromptTemplate;
+
 #[derive(Debug, Serialize, Clone)]
 pub struct Transcription {
     pub id: i64,
@@ -126,8 +129,11 @@ impl Store {
         .map_err(|e| format!("Failed to create transcription_segments table: {}", e))?;
 
         ensure_search_index(&conn)?;
+        prompt_templates::ensure_table(&conn)?;
 
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.seed_prompt_templates()?;
+        Ok(store)
     }
 
     /// Writes the final text, its segments and the `complete` status
