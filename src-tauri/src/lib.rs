@@ -8,7 +8,7 @@ mod summarize;
 mod transcribe;
 mod vad;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tauri::{Emitter, Manager, State};
@@ -25,6 +25,7 @@ use dictation::DictationSession;
 use summarize::{build_prompt, call_claude_cli, is_claude_cli_available};
 use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
+use transcribe::segment::Segment;
 use transcribe::whisper::Transcriber;
 
 /// Wrapper to allow AudioCapture (which contains cpal::Stream, a !Send type)
@@ -324,6 +325,21 @@ fn list_transcriptions(state: State<'_, AppState>) -> Result<Vec<Transcription>,
 fn get_transcription(state: State<'_, AppState>, id: i64) -> Result<Transcription, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.get(id)
+}
+
+#[tauri::command]
+fn list_segments(state: State<'_, AppState>, id: i64) -> Result<Vec<Segment>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_segments(id)
+}
+
+#[tauri::command]
+fn write_export_file(path: String, contents: String) -> Result<(), String> {
+    write_export(Path::new(&path), &contents)
+}
+
+fn write_export(path: &Path, contents: &str) -> Result<(), String> {
+    std::fs::write(path, contents).map_err(|e| format!("Could not write {}: {}", path.display(), e))
 }
 
 #[tauri::command]
@@ -1006,7 +1022,30 @@ pub fn run() {
             download_whisper_model,
             get_global_dictation_status,
             set_global_dictation,
+            list_segments,
+            write_export_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_export_writes_the_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.md");
+        write_export(&path, "# Hi\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Hi\n");
+    }
+
+    #[test]
+    fn write_export_reports_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("out.md");
+        let err = write_export(&path, "x").unwrap_err();
+        assert!(err.contains("out.md"), "{err}");
+    }
 }

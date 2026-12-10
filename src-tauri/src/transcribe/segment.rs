@@ -1,5 +1,7 @@
+use serde::Serialize;
+
 /// A piece of a transcription with its position in the source audio.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Segment {
     pub start_ms: i64,
     pub end_ms: i64,

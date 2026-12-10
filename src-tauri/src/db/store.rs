@@ -15,6 +15,7 @@ pub struct Transcription {
     pub summary: Option<String>,
     pub status: String,
     pub audio_path: Option<String>,
+    pub has_segments: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -275,7 +276,7 @@ impl Store {
     pub fn list(&self) -> Result<Vec<Transcription>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, text, language, duration_secs, created_at, summary, status, audio_path FROM transcriptions ORDER BY created_at DESC")
+            .prepare("SELECT id, title, text, language, duration_secs, created_at, summary, status, audio_path, EXISTS (SELECT 1 FROM transcription_segments s WHERE s.transcription_id = transcriptions.id) FROM transcriptions ORDER BY created_at DESC")
             .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
         let rows = stmt
@@ -290,6 +291,7 @@ impl Store {
                     summary: row.get(6)?,
                     status: row.get(7)?,
                     audio_path: row.get(8)?,
+                    has_segments: row.get(9)?,
                 })
             })
             .map_err(|e| format!("Failed to query: {}", e))?;
@@ -301,7 +303,7 @@ impl Store {
     pub fn get(&self, id: i64) -> Result<Transcription, String> {
         self.conn
             .query_row(
-                "SELECT id, title, text, language, duration_secs, created_at, summary, status, audio_path FROM transcriptions WHERE id = ?1",
+                "SELECT id, title, text, language, duration_secs, created_at, summary, status, audio_path, EXISTS (SELECT 1 FROM transcription_segments s WHERE s.transcription_id = transcriptions.id) FROM transcriptions WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(Transcription {
@@ -314,6 +316,7 @@ impl Store {
                         summary: row.get(6)?,
                         status: row.get(7)?,
                         audio_path: row.get(8)?,
+                    has_segments: row.get(9)?,
                     })
                 },
             )
@@ -1097,6 +1100,25 @@ mod tests {
 
         let store = Store::new(&path).expect("second open");
         assert_eq!(store.get_setting("k").unwrap(), Some("v".into()));
+    }
+
+    #[test]
+    fn has_segments_is_false_without_segments() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("t", "x", "pt", 1.0).unwrap();
+        assert!(!store.get(id).unwrap().has_segments);
+        assert!(!store.list().unwrap()[0].has_segments);
+    }
+
+    #[test]
+    fn has_segments_is_true_once_segments_are_saved() {
+        let (store, _f) = create_temp_store();
+        let id = store.insert_partial("t", "pt").unwrap();
+        store
+            .complete_with_segments(id, "a", 1.0, &[seg(0, 1000, "a")])
+            .unwrap();
+        assert!(store.get(id).unwrap().has_segments);
+        assert!(store.list().unwrap()[0].has_segments);
     }
 
     fn seg(start_ms: i64, end_ms: i64, text: &str) -> Segment {
