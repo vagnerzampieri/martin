@@ -20,7 +20,7 @@ use global_dictation::shared_transcriber::{
 };
 
 use audio::capture::{finalize_recording, AudioCapture};
-use db::store::{PendingRecording, Store, Transcription};
+use db::store::{PendingRecording, SearchHit, Store, Transcription};
 use dictation::DictationSession;
 use summarize::{build_prompt, call_claude_cli, is_claude_cli_available};
 use transcribe::cpu::check_cpu_support;
@@ -319,6 +319,15 @@ async fn transcribe_pending_recording(
 fn list_transcriptions(state: State<'_, AppState>) -> Result<Vec<Transcription>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.list()
+}
+
+#[tauri::command]
+fn search_transcriptions(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<SearchHit>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.search(&query)
 }
 
 #[tauri::command]
@@ -1019,6 +1028,7 @@ pub fn run() {
             transcribe_pending_recording,
             cancel_job,
             list_transcriptions,
+            search_transcriptions,
             get_transcription,
             delete_transcription,
             check_claude_cli,
