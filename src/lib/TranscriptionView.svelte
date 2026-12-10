@@ -2,6 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { onMount } from "svelte";
     import { t } from "./i18n.js";
+    import ExportMenu from "./ExportMenu.svelte";
 
     let { transcription, onBack } = $props();
 
@@ -65,11 +66,14 @@
 <div class="view">
     <div class="header">
         <button class="btn-back" onclick={onBack}>← {t("back")}</button>
-        {#if !summaryText && claudeAvailable}
-            <button class="btn-action" onclick={summarize} disabled={summarizing}>
-                {summarizing ? t("summarizing") : t("summarize")}
-            </button>
-        {/if}
+        <div class="header-actions">
+            {#if !summaryText && claudeAvailable}
+                <button class="btn-action" onclick={summarize} disabled={summarizing}>
+                    {summarizing ? t("summarizing") : t("summarize")}
+                </button>
+            {/if}
+            <ExportMenu {transcription} />
+        </div>
     </div>
 
     {#if error}
@@ -109,6 +113,12 @@
         justify-content: space-between;
         align-items: center;
         margin-bottom: 16px;
+    }
+
+    .header-actions {
+        display: flex;
+        gap: 8px;
+        align-items: center;
     }
 
     .btn-back {

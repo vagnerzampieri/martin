@@ -3,10 +3,11 @@
     import { onMount } from "svelte";
     import { t } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
+    import ExportMenu from "./ExportMenu.svelte";
 
     let { onSelect } = $props();
 
-    /** @type {Array<{id: number, summary?: string, [key: string]: any}>} */
+    /** @type {Array<{id: number, title: string, text: string, language: string, duration_secs: number, created_at: string, summary?: string, status: string, has_segments: boolean}>} */
     let transcriptions = $state([]);
     let loading = $state(true);
     let error = $state("");
@@ -96,6 +97,7 @@
                             {summarizingId === item.id ? t("summarizing") : t("summarize")}
                         </button>
                     {/if}
+                    <ExportMenu transcription={item} />
                     <button class="delete" onclick={(e) => { e.stopPropagation(); remove(item.id); }}>
                         ×
                     </button>
