@@ -2,6 +2,7 @@ pub mod choice;
 pub mod claude_cli;
 pub mod ollama;
 pub mod prompt;
+pub mod title;
 
 /// The language model a summary is sent to.
 #[derive(Debug, Clone, PartialEq, Eq)]
