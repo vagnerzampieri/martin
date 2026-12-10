@@ -19,6 +19,12 @@ pub struct Transcription {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct SearchHit {
+    pub transcription: Transcription,
+    pub snippet: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct PendingRecording {
     pub id: i64,
     pub file_path: String,
@@ -118,6 +124,8 @@ impl Store {
                 ON transcription_segments(transcription_id);",
         )
         .map_err(|e| format!("Failed to create transcription_segments table: {}", e))?;
+
+        ensure_search_index(&conn)?;
 
         Ok(Self { conn })
     }
@@ -280,20 +288,7 @@ impl Store {
             .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(Transcription {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    text: row.get(2)?,
-                    language: row.get(3)?,
-                    duration_secs: row.get(4)?,
-                    created_at: row.get(5)?,
-                    summary: row.get(6)?,
-                    status: row.get(7)?,
-                    audio_path: row.get(8)?,
-                    has_segments: row.get(9)?,
-                })
-            })
+            .query_map([], transcription_from_row)
             .map_err(|e| format!("Failed to query: {}", e))?;
 
         rows.collect::<Result<Vec<_>, _>>()
@@ -305,22 +300,38 @@ impl Store {
             .query_row(
                 "SELECT id, title, text, language, duration_secs, created_at, summary, status, audio_path, EXISTS (SELECT 1 FROM transcription_segments s WHERE s.transcription_id = transcriptions.id) FROM transcriptions WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(Transcription {
-                        id: row.get(0)?,
-                        title: row.get(1)?,
-                        text: row.get(2)?,
-                        language: row.get(3)?,
-                        duration_secs: row.get(4)?,
-                        created_at: row.get(5)?,
-                        summary: row.get(6)?,
-                        status: row.get(7)?,
-                        audio_path: row.get(8)?,
-                    has_segments: row.get(9)?,
-                    })
-                },
+                transcription_from_row,
             )
             .map_err(|e| format!("Transcription not found: {}", e))
+    }
+
+    /// Transcriptions containing every word of `input`, best match first.
+    /// Snippets wrap each match in STX (`\u{2}`) and ETX (`\u{3}`).
+    pub fn search(&self, input: &str) -> Result<Vec<SearchHit>, String> {
+        let Some(query) = fts_query(input) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT t.id, t.title, t.text, t.language, t.duration_secs, t.created_at, t.summary, t.status, t.audio_path,
+                    EXISTS (SELECT 1 FROM transcription_segments s WHERE s.transcription_id = t.id),
+                    snippet(transcriptions_fts, -1, char(2), char(3), '…', 12)
+                 FROM transcriptions_fts JOIN transcriptions t ON t.id = transcriptions_fts.rowid
+                 WHERE transcriptions_fts MATCH ?1
+                 ORDER BY bm25(transcriptions_fts)",
+            )
+            .map_err(|e| format!("Failed to prepare search: {}", e))?;
+        let rows = stmt
+            .query_map(params![query], |row| {
+                Ok(SearchHit {
+                    transcription: transcription_from_row(row)?,
+                    snippet: row.get(10)?,
+                })
+            })
+            .map_err(|e| format!("Failed to search: {}", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read search hit: {}", e))
     }
 
     pub fn save_summary(&self, id: i64, summary: &str) -> Result<(), String> {
@@ -482,6 +493,90 @@ impl Store {
             .map_err(|e| format!("Failed to write setting '{}': {}", key, e))?;
         Ok(())
     }
+}
+
+/// Creates the full-text index over title, text and summary, and the triggers
+/// that keep it in step with `transcriptions`. On a database that predates
+/// the index, existing rows are indexed once by `rebuild`.
+fn ensure_search_index(conn: &Connection) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start transaction: {}", e))?;
+    let existed: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'transcriptions_fts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to check search index: {}", e))?;
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS transcriptions_fts USING fts5(
+            title, text, summary,
+            content='transcriptions', content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER IF NOT EXISTS transcriptions_fts_ai AFTER INSERT ON transcriptions BEGIN
+            INSERT INTO transcriptions_fts(rowid, title, text, summary)
+                VALUES (new.id, new.title, new.text, new.summary);
+        END;
+        CREATE TRIGGER IF NOT EXISTS transcriptions_fts_ad AFTER DELETE ON transcriptions BEGIN
+            INSERT INTO transcriptions_fts(transcriptions_fts, rowid, title, text, summary)
+                VALUES ('delete', old.id, old.title, old.text, old.summary);
+        END;
+        CREATE TRIGGER IF NOT EXISTS transcriptions_fts_au AFTER UPDATE OF title, text, summary ON transcriptions BEGIN
+            INSERT INTO transcriptions_fts(transcriptions_fts, rowid, title, text, summary)
+                VALUES ('delete', old.id, old.title, old.text, old.summary);
+            INSERT INTO transcriptions_fts(rowid, title, text, summary)
+                VALUES (new.id, new.title, new.text, new.summary);
+        END;",
+    )
+    .map_err(|e| format!("Failed to create search index: {}", e))?;
+    if !existed {
+        tx.execute(
+            "INSERT INTO transcriptions_fts(transcriptions_fts) VALUES('rebuild')",
+            [],
+        )
+        .map_err(|e| format!("Failed to build search index: {}", e))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Failed to commit search index: {}", e))
+}
+
+/// Turns free text into an FTS5 query that cannot be a syntax error: each
+/// word is quoted, so quotes, `*`, `-` and keywords typed by the user lose
+/// their meaning. Words are joined with spaces (AND) and the last one is a
+/// prefix, so results keep up while the user is still typing it.
+pub fn fts_query(input: &str) -> Option<String> {
+    let words: Vec<String> = input
+        .split(|c: char| !(c.is_alphanumeric() || is_combining_accent(c)))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{}\"", w))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    Some(format!("{}*", words.join(" ")))
+}
+
+/// Text pasted from PDFs can carry accents as separate combining marks
+/// (`a` + U+0303 instead of `ã`); they belong to the word, as in unicode61.
+fn is_combining_accent(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+fn transcription_from_row(row: &rusqlite::Row) -> rusqlite::Result<Transcription> {
+    Ok(Transcription {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        text: row.get(2)?,
+        language: row.get(3)?,
+        duration_secs: row.get(4)?,
+        created_at: row.get(5)?,
+        summary: row.get(6)?,
+        status: row.get(7)?,
+        audio_path: row.get(8)?,
+        has_segments: row.get(9)?,
+    })
 }
 
 fn replace_segments(
@@ -1247,5 +1342,197 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn fts_query_quotes_words_and_prefixes_the_last() {
+        assert_eq!(
+            fts_query("reunião café").as_deref(),
+            Some("\"reunião\" \"café\"*")
+        );
+    }
+
+    #[test]
+    fn fts_query_drops_quotes_and_operators() {
+        assert_eq!(
+            fts_query("reunião \"café*").as_deref(),
+            Some("\"reunião\" \"café\"*")
+        );
+        assert_eq!(
+            fts_query("aula -prova (OR)").as_deref(),
+            Some("\"aula\" \"prova\" \"OR\"*")
+        );
+    }
+
+    #[test]
+    fn fts_query_single_word_is_a_prefix() {
+        assert_eq!(fts_query("  transcr ").as_deref(), Some("\"transcr\"*"));
+    }
+
+    #[test]
+    fn fts_query_returns_none_without_words() {
+        assert_eq!(fts_query("\"*-() "), None);
+        assert_eq!(fts_query(""), None);
+    }
+
+    fn hit_ids(store: &Store, query: &str) -> Vec<i64> {
+        store
+            .search(query)
+            .expect("search")
+            .iter()
+            .map(|hit| hit.transcription.id)
+            .collect()
+    }
+
+    #[test]
+    fn search_finds_matches_in_title_text_and_summary() {
+        let (store, _f) = create_temp_store();
+        let in_title = store.save("Palavra no título", "nada", "pt", 1.0).unwrap();
+        let in_text = store
+            .save("Outro", "tem a palavra aqui", "pt", 1.0)
+            .unwrap();
+        let in_summary = store.save("Terceiro", "sem nada", "pt", 1.0).unwrap();
+        store
+            .save_summary(in_summary, "resumo com palavra")
+            .unwrap();
+        store.save("Quarto", "irrelevante", "pt", 1.0).unwrap();
+
+        let mut ids = hit_ids(&store, "palavra");
+        ids.sort();
+        assert_eq!(ids, vec![in_title, in_text, in_summary]);
+    }
+
+    #[test]
+    fn search_ignores_accents_and_case() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("T", "Reunião de pauta", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "REUNIAO"), vec![id]);
+    }
+
+    #[test]
+    fn search_matches_a_prefix_on_the_last_word_only() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("T", "a transcrição da aula", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "transcr"), vec![id]);
+        assert_eq!(hit_ids(&store, "transcrição aul"), vec![id]);
+        assert!(hit_ids(&store, "aul transcrição").is_empty());
+    }
+
+    #[test]
+    fn search_requires_all_words() {
+        let (store, _f) = create_temp_store();
+        store.save("T", "aula de cálculo", "pt", 1.0).unwrap();
+        let fisica = store.save("T", "aula de física", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "aula física"), vec![fisica]);
+    }
+
+    #[test]
+    fn search_ranks_more_occurrences_first() {
+        let (store, _f) = create_temp_store();
+        let fewer = store.save("T", "aula fim fim fim", "pt", 1.0).unwrap();
+        let more = store.save("T", "aula aula aula fim", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "aula"), vec![more, fewer]);
+    }
+
+    #[test]
+    fn search_follows_update_text() {
+        let (store, _f) = create_temp_store();
+        let id = store.insert_partial("Ditado", "pt").unwrap();
+        store.update_text(id, "primeira versão", 1.0).unwrap();
+        store.update_text(id, "segunda versão", 2.0).unwrap();
+        assert!(hit_ids(&store, "primeira").is_empty());
+        assert_eq!(hit_ids(&store, "segunda"), vec![id]);
+    }
+
+    #[test]
+    fn search_follows_summary_and_title_changes() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("Antigo", "texto", "pt", 1.0).unwrap();
+        store.save_summary(id, "resumo novo").unwrap();
+        store.update_title(id, "título novo").unwrap();
+        assert_eq!(hit_ids(&store, "resumo"), vec![id]);
+        assert_eq!(hit_ids(&store, "título"), vec![id]);
+        assert!(hit_ids(&store, "antigo").is_empty());
+    }
+
+    #[test]
+    fn search_forgets_deleted_transcriptions() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("T", "apagar isto", "pt", 1.0).unwrap();
+        store.delete(id).unwrap();
+        assert!(hit_ids(&store, "apagar").is_empty());
+    }
+
+    #[test]
+    fn search_with_no_words_returns_empty() {
+        let (store, _f) = create_temp_store();
+        store.save("T", "texto", "pt", 1.0).unwrap();
+        assert!(store.search("\"*-()").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_snippet_marks_the_match() {
+        let (store, _f) = create_temp_store();
+        store.save("T", "a transcrição da aula", "pt", 1.0).unwrap();
+        let hits = store.search("aula").unwrap();
+        assert!(hits[0].snippet.contains("\u{2}aula\u{3}"));
+    }
+
+    #[test]
+    fn search_works_for_rows_without_summary_or_text() {
+        let (store, _f) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        assert_eq!(hit_ids(&store, "reuniao"), vec![id]);
+    }
+
+    #[test]
+    fn upgrade_indexes_existing_rows_once() {
+        let temp_file = NamedTempFile::new().expect("temp file");
+        let path = temp_file.path().to_path_buf();
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open raw");
+            conn.execute(
+                "CREATE TABLE transcriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT 'pt',
+                    duration_secs REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    summary TEXT,
+                    status TEXT NOT NULL DEFAULT 'complete',
+                    audio_path TEXT
+                )",
+                [],
+            )
+            .expect("create previous schema");
+            conn.execute(
+                "INSERT INTO transcriptions (title, text) VALUES ('old', 'texto antigo')",
+                [],
+            )
+            .expect("seed");
+        }
+
+        let store = Store::new(&path).expect("upgrade open");
+        assert_eq!(hit_ids(&store, "antigo"), vec![1]);
+        drop(store);
+
+        let store = Store::new(&path).expect("second open");
+        assert_eq!(hit_ids(&store, "antigo"), vec![1]);
+    }
+
+    #[test]
+    fn fts_query_keeps_decomposed_accents_inside_the_word() {
+        assert_eq!(
+            fts_query("reunia\u{303}o").as_deref(),
+            Some("\"reunia\u{303}o\"*")
+        );
+    }
+
+    #[test]
+    fn search_finds_text_with_a_decomposed_accent_query() {
+        let (store, _f) = create_temp_store();
+        let id = store.save("T", "a reunião de pauta", "pt", 1.0).unwrap();
+        assert_eq!(hit_ids(&store, "reunia\u{303}o de"), vec![id]);
     }
 }

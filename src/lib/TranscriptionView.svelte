@@ -3,8 +3,9 @@
     import { onMount } from "svelte";
     import { t } from "./i18n.js";
     import ExportMenu from "./ExportMenu.svelte";
+    import { findMatches, splitHighlighted } from "./highlight.js";
 
-    let { transcription, onBack } = $props();
+    let { transcription, onBack, highlight = "" } = $props();
 
     let copied = $state(false);
     let copyFailed = $state(false);
@@ -15,6 +16,17 @@
     let summaryText = $derived(localSummary || transcription.summary || "");
     let claudeAvailable = $state(false);
     let error = $state("");
+    /** @type {HTMLElement | undefined} */
+    let root = $state();
+
+    let textParts = $derived(
+        splitHighlighted(transcription.text, findMatches(transcription.text, highlight))
+    );
+    let summaryParts = $derived(splitHighlighted(summaryText, findMatches(summaryText, highlight)));
+
+    onMount(() => {
+        root?.querySelector("mark")?.scrollIntoView({ block: "center" });
+    });
 
     onMount(async () => {
         try {
@@ -63,7 +75,7 @@
     }
 </script>
 
-<div class="view">
+<div class="view" bind:this={root}>
     <div class="header">
         <button class="btn-back" onclick={onBack}>← {t("back")}</button>
         <div class="header-actions">
@@ -89,7 +101,7 @@
             {copied ? t("copied") : copyFailed ? t("copyFailed") : t("copyText")}
         </button>
     </div>
-    <pre class="transcript">{transcription.text}</pre>
+    <pre class="transcript">{#each textParts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
 
     {#if summaryText}
         <div class="section-header summary-section">
@@ -98,7 +110,7 @@
                 {summaryCopied ? t("copied") : summaryCopyFailed ? t("copyFailed") : t("copyText")}
             </button>
         </div>
-        <pre class="transcript summary">{summaryText}</pre>
+        <pre class="transcript summary">{#each summaryParts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
     {/if}
 </div>
 
@@ -194,6 +206,12 @@
 
     .summary {
         border-color: var(--success);
+    }
+
+    mark {
+        background: rgba(255, 193, 7, 0.35);
+        color: var(--text);
+        border-radius: 2px;
     }
 
     .copy-success {
