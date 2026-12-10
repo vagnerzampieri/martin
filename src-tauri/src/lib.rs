@@ -453,6 +453,39 @@ async fn summarize_transcription(
     Ok(summary)
 }
 
+/// A rename to nothing would leave the history with a blank row.
+fn checked_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("title_empty".to_string());
+    }
+    Ok(title.to_string())
+}
+
+#[tauri::command]
+fn rename_transcription(
+    state: State<'_, AppState>,
+    id: i64,
+    title: String,
+) -> Result<String, String> {
+    let title = checked_title(&title)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.update_title(id, &title)?;
+    Ok(title)
+}
+
+#[tauri::command]
+fn get_auto_titles(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.auto_titles_enabled()
+}
+
+#[tauri::command]
+fn set_auto_titles(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.set_auto_titles(enabled)
+}
+
 #[derive(serde::Serialize)]
 struct PromptTemplateList {
     templates: Vec<PromptTemplate>,
@@ -1137,6 +1170,9 @@ pub fn run() {
             ai_status,
             set_ai_backend,
             summarize_transcription,
+            rename_transcription,
+            get_auto_titles,
+            set_auto_titles,
             list_prompt_templates,
             create_prompt_template,
             update_prompt_template,
@@ -1198,6 +1234,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn checked_title_trims() {
+        assert_eq!(checked_title("  Planejamento  ").unwrap(), "Planejamento");
+    }
+
+    #[test]
+    fn checked_title_rejects_blank() {
+        assert_eq!(checked_title(" \t ").unwrap_err(), "title_empty");
+    }
 
     #[test]
     fn write_export_writes_the_contents() {
