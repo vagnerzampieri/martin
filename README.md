@@ -50,6 +50,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Bilingual UI** — Portuguese and English, follows system locale (also used for transcription language)
 - **Transcription history** — browse, view, copy, and delete past transcriptions
 - **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
+- **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
 - **AI summary** — summarize transcriptions with key points via Claude Code CLI, with copy support
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
 

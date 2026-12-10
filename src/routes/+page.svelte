@@ -18,6 +18,8 @@
     let showGlossary = $state(false);
     /** @type {object | null} */
     let selectedTranscription = $state(null);
+    // Kept while a search result is open, so Back returns to the same results.
+    let searchQuery = $state("");
     let modelReady = $state(true);
     let checkingModel = $state(true);
     let cpuError = $state("");
@@ -63,23 +65,35 @@
         // error is displayed inside ModelDownload; nothing to do here
     }
 
-    /** @param {object} transcription */
-    function showTranscription(transcription) {
+    /**
+     * @param {object} transcription
+     * @param {string} [query] the search that found it, if any
+     */
+    function showTranscription(transcription, query = "") {
         selectedTranscription = transcription;
+        searchQuery = query;
         currentView = "view";
     }
 
     function showRecorder() {
         currentView = "recorder";
         selectedTranscription = null;
+        searchQuery = "";
     }
 
     function showDictation() {
         currentView = "dictation";
         selectedTranscription = null;
+        searchQuery = "";
     }
 
     function showHistory() {
+        currentView = "history";
+        selectedTranscription = null;
+        searchQuery = "";
+    }
+
+    function backToHistory() {
         currentView = "history";
         selectedTranscription = null;
     }
@@ -131,13 +145,14 @@
     {#if currentView === "recorder"}
         <Recorder />
     {:else if currentView === "dictation"}
-        <Dictation onTranscribed={showTranscription} />
+        <Dictation onTranscribed={(/** @type {object} */ t) => showTranscription(t)} />
     {:else if currentView === "history"}
-        <History onSelect={showTranscription} />
+        <History onSelect={showTranscription} initialQuery={searchQuery} />
     {:else if currentView === "view" && selectedTranscription}
         <TranscriptionView
             transcription={selectedTranscription}
-            onBack={showHistory}
+            highlight={searchQuery}
+            onBack={backToHistory}
         />
     {/if}
 </main>
