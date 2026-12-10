@@ -208,7 +208,7 @@ cargo clippy             # Lint Rust code
 ./scripts/build-release.sh  # Release packages (.deb, .rpm, AppImage)
 ```
 
-Build release packages with `scripts/build-release.sh`, not `cargo tauri build` directly. whisper.cpp is compiled for a fixed x86-64 level (AVX, AVX2, FMA, F16C) through `src-tauri/cmake/portable.cmake`, so the package runs on other machines and not only on the one that built it. The script rebuilds whisper.cpp from scratch, because an older `target/` may still hold a build tuned to your CPU, and fails if the result is not portable. It refuses to run with `CFLAGS`, `RUSTFLAGS` and similar variables set, since they can tie the build to your CPU. On a CPU without those features, martin shows a warning at startup and does not download or load the model.
+Build release packages with `./scripts/build-release.sh`, not `cargo tauri build`: it compiles whisper.cpp for a fixed x86-64 level (AVX2) so the package runs on other machines, and fails if the build is tied to your CPU. On a CPU without AVX2, martin shows a warning at startup instead of downloading the model.
 
 ## Architecture
 
