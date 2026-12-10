@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Looks `claude` up on `PATH` the way a shell would, without spawning one.
-pub fn is_claude_cli_available() -> bool {
+pub fn is_available() -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     find_in_path("claude", &path, &executable_extensions()).is_some()
 }
@@ -52,14 +52,7 @@ fn executable_extensions() -> Vec<OsString> {
     vec![OsString::new()]
 }
 
-pub fn build_prompt(transcription_text: &str) -> String {
-    format!(
-        "Resuma esta transcrição de reunião. Inclua um resumo geral e os key points principais:\n\n{}",
-        transcription_text
-    )
-}
-
-pub fn call_claude_cli(prompt: &str) -> Result<String, String> {
+pub fn complete(prompt: &str) -> Result<String, String> {
     let output = Command::new("claude")
         .arg("-p")
         .arg(prompt)
@@ -75,29 +68,6 @@ pub fn call_claude_cli(prompt: &str) -> Result<String, String> {
         .map_err(|e| format!("Invalid UTF-8 from claude CLI: {}", e))?;
 
     Ok(summary.trim().to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_prompt_includes_transcription_text() {
-        let text = "Alice said hello. Bob replied.";
-        let prompt = build_prompt(text);
-
-        assert!(prompt.contains("Resuma esta transcrição de reunião"));
-        assert!(prompt.contains("key points"));
-        assert!(prompt.contains(text));
-    }
-
-    #[test]
-    fn build_prompt_handles_empty_text() {
-        let prompt = build_prompt("");
-
-        assert!(prompt.contains("Resuma esta transcrição de reunião"));
-        assert!(prompt.ends_with("\n\n"));
-    }
 }
 
 #[cfg(all(test, unix))]

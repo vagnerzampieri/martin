@@ -2,9 +2,9 @@ mod audio;
 mod db;
 mod dictation;
 mod global_dictation;
+mod llm;
 mod model;
 mod postprocess;
-mod summarize;
 mod transcribe;
 mod vad;
 
@@ -22,7 +22,7 @@ use global_dictation::shared_transcriber::{
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, SearchHit, Store, Transcription};
 use dictation::DictationSession;
-use summarize::{build_prompt, call_claude_cli, is_claude_cli_available};
+use llm::{build_prompt, LlmBackend};
 use transcribe::cpu::check_cpu_support;
 use transcribe::job::TranscriptionJob;
 use transcribe::segment::Segment;
@@ -372,7 +372,7 @@ fn delete_transcription(state: State<'_, AppState>, id: i64) -> Result<(), Strin
 
 #[tauri::command]
 fn check_claude_cli() -> bool {
-    is_claude_cli_available()
+    llm::claude_cli::is_available()
 }
 
 #[tauri::command]
@@ -385,9 +385,10 @@ async fn summarize_transcription(state: State<'_, AppState>, id: i64) -> Result<
 
     let prompt = build_prompt(&text);
 
-    let summary = tauri::async_runtime::spawn_blocking(move || call_claude_cli(&prompt))
-        .await
-        .map_err(|e| format!("Summary task failed: {}", e))??;
+    let summary =
+        tauri::async_runtime::spawn_blocking(move || LlmBackend::ClaudeCli.complete(&prompt))
+            .await
+            .map_err(|e| format!("Summary task failed: {}", e))??;
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.save_summary(id, &summary)?;
