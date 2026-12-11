@@ -1,13 +1,14 @@
 <script>
     import { invoke } from "@tauri-apps/api/core";
     import { listen } from "@tauri-apps/api/event";
-    import { onMount } from "svelte";
+    import { onMount, tick } from "svelte";
     import { t } from "./i18n.js";
     import ExportMenu from "./ExportMenu.svelte";
     import { findMatches, splitHighlighted } from "./highlight.js";
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
     import TranscriptChat from "./TranscriptChat.svelte";
+    import { toTurns } from "./dialogue.js";
     import { pickerSelection, templatesVersion } from "./promptTemplates.js";
     import { canSaveTitle, titleErrorKey } from "./titles.js";
     import { logError } from "./log.js";
@@ -44,9 +45,32 @@
         splitHighlighted(transcription.text, findMatches(transcription.text, highlight))
     );
     let summaryParts = $derived(splitHighlighted(summaryText, findMatches(summaryText, highlight)));
+    /** @type {import("./dialogue.js").Turn[]} empty unless the segments have speakers */
+    let turns = $state([]);
+    let turnParts = $derived(
+        turns.map((turn) => ({
+            speaker: turn.speaker,
+            parts: splitHighlighted(turn.text, findMatches(turn.text, highlight)),
+        }))
+    );
+
+    /** A recording of both sources shows as a dialogue of You and Others. */
+    async function loadTurns() {
+        if (!transcription.has_segments) return;
+        try {
+            turns = toTurns(await invoke("list_segments", { id: transcription.id }));
+        } catch (e) {
+            logError("segments", e);
+            return;
+        }
+        if (turns.length === 0) return;
+        await tick();
+        root?.querySelector("mark")?.scrollIntoView({ block: "center" });
+    }
 
     onMount(() => {
         root?.querySelector("mark")?.scrollIntoView({ block: "center" });
+        loadTurns();
 
         // The AI title can arrive minutes after this view opened.
         /** @type {(() => void) | null} */
@@ -254,7 +278,18 @@
             {copied ? t("copied") : copyFailed ? t("copyFailed") : t("copyText")}
         </button>
     </div>
-    <pre class="transcript">{#each textParts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
+    {#if turnParts.length > 0}
+        <div class="transcript dialogue">
+            {#each turnParts as turn}
+                <p class="turn" class:you={turn.speaker === "you"} class:others={turn.speaker === "others"}>
+                    {#if turn.speaker}<span class="speaker">{turn.speaker === "you" ? t("speakerYou") : t("speakerOthers")}</span>{/if}
+                    <span class="turn-text">{#each turn.parts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
+                </p>
+            {/each}
+        </div>
+    {:else}
+        <pre class="transcript">{#each textParts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
+    {/if}
 
     {#if summaryText}
         <div class="section-header summary-section">
@@ -362,6 +397,40 @@
         line-height: 1.6;
         max-height: 60vh;
         overflow-y: auto;
+    }
+
+    .dialogue {
+        white-space: normal;
+    }
+
+    .turn {
+        margin: 0 0 12px;
+        padding-left: 10px;
+        border-left: 3px solid var(--border);
+    }
+
+    .turn:last-child {
+        margin-bottom: 0;
+    }
+
+    .turn.you {
+        border-left-color: var(--info);
+    }
+
+    .turn.others {
+        border-left-color: var(--success);
+    }
+
+    .speaker {
+        display: block;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+    }
+
+    .turn-text {
+        white-space: pre-wrap;
     }
 
     .section-header {

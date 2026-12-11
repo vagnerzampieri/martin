@@ -9,7 +9,7 @@ Tauri 2 desktop app — Svelte 5 (SvelteKit) frontend, Rust backend. Captures mi
 Recording uses two sources mixed into one WAV:
 - **Microphone** — cpal with ALSA backend
 - **System audio** — `pw-record` subprocess targeting default PipeWire sink (resolved via `wpctl inspect`)
-- On stop, both WAVs are mixed (`audio/mix.rs`) and the temp files deleted
+- On stop, both WAVs are mixed (`audio/mix.rs`) and the temp files deleted; the mix also records each track's level per 100 ms (`audio/activity.rs`), kept with the pending recording, so the transcription labels each segment You (mic) or Others (system) (`transcribe/speakers.rs`)
 - Falls back to mic-only if PipeWire is unavailable
 - Optional live preview (`live_preview/`): taps the mic samples, tails the growing `.sys.wav`, and shows a transcript that is never stored; it never changes the recorded files
 
