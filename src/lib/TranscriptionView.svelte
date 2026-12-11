@@ -7,6 +7,7 @@
     import { findMatches, splitHighlighted } from "./highlight.js";
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
+    import TranscriptChat from "./TranscriptChat.svelte";
     import { pickerSelection, templatesVersion } from "./promptTemplates.js";
     import { canSaveTitle, titleErrorKey } from "./titles.js";
     import { logError } from "./log.js";
@@ -264,6 +265,13 @@
         </div>
         <pre class="transcript summary">{#each summaryParts as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
     {/if}
+
+    <TranscriptChat
+        transcriptionId={transcription.id}
+        transcriptText={transcription.text}
+        {aiStatus}
+        onChooseBackend={() => (showAiSettings = true)}
+    />
 </div>
 
 <style>

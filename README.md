@@ -53,6 +53,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
 - **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
 - **AI summary** — summarize transcriptions using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
+- **Chat with a transcription** — ask free-form questions about a transcription ("what was decided about X?", "list every deadline") and get answers from the same AI backend; the conversation is kept per transcription and can be cleared
 - **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
 - **Titles** — rename any transcription from its view; optionally, turn on "Generate titles automatically" in the AI settings and the chosen backend titles each finished transcription from its first 3000 characters (off by default, since with Claude that text leaves your computer)
 - **Privacy first** — audio files deleted after transcription, data stays in local SQLite
@@ -240,17 +241,19 @@ src-tauri/src/
 │   ├── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
 │   ├── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
 │   ├── store/live_preview.rs # Live preview toggle setting
+│   ├── store/chat.rs   # Questions and answers kept per transcription
 │   └── store/titles.rs # Auto titles setting and the rename-safe title update
 ├── dictation.rs        # Real-time mic capture + transcription loop + level/state emitter
 ├── live_preview/       # Opt-in live transcript while recording: mixer, system file tail, window, worker
 ├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
 ├── postprocess.rs      # Pure text normalization: voice commands, spacing, capitalization
-├── llm/                # AI summaries and titles
+├── llm/                # AI summaries, titles and chat
 │   ├── mod.rs          # LlmBackend: Claude CLI or Ollama
-│   ├── claude_cli.rs   # `claude -p` and the PATH lookup
-│   ├── ollama.rs       # Ollama HTTP client, context sizing
+│   ├── claude_cli.rs   # `claude -p` with the prompt on stdin, and the PATH lookup
+│   ├── ollama.rs       # Ollama HTTP client, context sizing (chat keeps it stable so follow-ups reuse the cache)
 │   ├── prompt.rs       # Template + transcript → prompt
+│   ├── chat.rs         # Transcript + earlier exchanges + question → chat prompt
 │   ├── title.rs        # Title prompt and cleanup of the model answer
 │   └── choice.rs       # the user's backend choice and what is installed
 ├── vad.rs              # Pure RMS-based silence detection helpers

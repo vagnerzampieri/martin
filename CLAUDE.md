@@ -2,7 +2,7 @@
 
 ## Project
 
-Tauri 2 desktop app — Svelte 5 (SvelteKit) frontend, Rust backend. Captures microphone + system audio (via PipeWire's `pw-record`), transcribes locally with Whisper, stores results in SQLite. Privacy-first: no cloud, no internet required. AI summaries go through the backend the user picks: a local Ollama model or the Claude CLI (`src-tauri/src/llm/`). The prompt comes from a user-editable template stored in SQLite (`db/store/prompt_templates.rs`). When the user turns on automatic titles (off by default), the same backend titles each finished transcription in the background (`auto_title.rs`); a title the user typed is never overwritten.
+Tauri 2 desktop app — Svelte 5 (SvelteKit) frontend, Rust backend. Captures microphone + system audio (via PipeWire's `pw-record`), transcribes locally with Whisper, stores results in SQLite. Privacy-first: no cloud, no internet required. AI summaries go through the backend the user picks: a local Ollama model or the Claude CLI (`src-tauri/src/llm/`). The prompt comes from a user-editable template stored in SQLite (`db/store/prompt_templates.rs`). When the user turns on automatic titles (off by default), the same backend titles each finished transcription in the background (`auto_title.rs`); a title the user typed is never overwritten. The transcription view has a chat: each question goes through the same backend with the transcript and the earlier exchanges (`llm/chat.rs`), and the conversation is stored per transcription (`db/store/chat.rs`).
 
 ### Audio Pipeline
 
