@@ -162,22 +162,34 @@ mod path_lookup_tests {
         path
     }
 
+    /// Another test thread can fork while `script` still has the file open
+    /// for writing; until that child execs, running the script fails with
+    /// "Text file busy" (ETXTBSY). Only the tests write executables.
+    fn run_script(program: &Path, prompt: &str) -> Result<String, String> {
+        for _ in 0..50 {
+            match run(program.as_os_str(), prompt) {
+                Err(e) if e.contains("Text file busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                result => return result,
+            }
+        }
+        run(program.as_os_str(), prompt)
+    }
+
     #[test]
     fn a_prompt_larger_than_an_argument_reaches_the_cli_on_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let fake = script(dir.path(), "cat");
         let prompt = "- ".to_string() + &"a".repeat(200_000);
-        assert_eq!(
-            run(fake.as_os_str(), &prompt),
-            Ok(prompt.trim().to_string())
-        );
+        assert_eq!(run_script(&fake, &prompt), Ok(prompt.trim().to_string()));
     }
 
     #[test]
     fn a_failing_cli_reports_its_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let fake = script(dir.path(), "echo boom >&2; exit 1");
-        let error = run(fake.as_os_str(), "oi").unwrap_err();
+        let error = run_script(&fake, "oi").unwrap_err();
         assert!(error.contains("boom"), "{error}");
     }
 
