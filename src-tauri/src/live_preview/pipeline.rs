@@ -84,7 +84,10 @@ impl PreviewPipeline {
                     emit(PreviewEvent::Status(status));
                 }
             }
-            PassResult::Failed(e) => log::warn!("live preview pass failed: {}", e),
+            PassResult::Failed(e) => {
+                log::warn!("live preview pass failed: {}", e);
+                self.window.pass_failed();
+            }
         }
     }
 

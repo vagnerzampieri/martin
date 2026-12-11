@@ -95,6 +95,15 @@ impl PreviewWindow {
         (self.text(), status)
     }
 
+    /// A pass errored. The window keeps its audio for the next try, but the
+    /// 30 s cap still holds, so repeated failures never grow it unbounded.
+    pub fn pass_failed(&mut self) {
+        if self.samples.len() > MAX_WINDOW_SAMPLES {
+            self.commit_pass_text(SPACE);
+            self.clear_audio();
+        }
+    }
+
     /// The transcriber was busy: this audio will never be transcribed, but
     /// text an earlier pass made from it stays.
     pub fn pass_skipped(&mut self) -> Option<PreviewStatus> {
@@ -235,5 +244,21 @@ mod tests {
         window.push(&speech(2.0));
         let (text, _) = window.pass_done("depois");
         assert_eq!(text.stable_text, "Antes");
+    }
+
+    #[test]
+    fn failed_passes_after_a_success_still_keep_the_window_bounded() {
+        let mut window = PreviewWindow::new();
+        window.push(&speech(2.0));
+        window.pass_done("oi");
+        for _ in 0..200 {
+            if window.push(&speech(0.5)) {
+                window.pass_failed();
+            }
+        }
+        assert!(window.audio().len() <= 30 * SECOND);
+        window.push(&speech(2.0));
+        let (text, _) = window.pass_done("tchau");
+        assert!(text.stable_text.starts_with("Oi"));
     }
 }

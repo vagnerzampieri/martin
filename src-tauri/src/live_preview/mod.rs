@@ -25,12 +25,13 @@ pub struct LivePreview {
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     tap: PreviewTap,
+    tap_generation: u64,
 }
 
 impl LivePreview {
     pub fn start(config: PipelineConfig, mut run_pass: PassRunner, mut emit: EventSink) -> Self {
         let tap = config.tap.clone();
-        tap.enable();
+        let tap_generation = tap.enable();
         let running = Arc::new(AtomicBool::new(true));
         let worker_running = running.clone();
         let mut pipeline = PreviewPipeline::new(config);
@@ -45,6 +46,7 @@ impl LivePreview {
             running,
             worker: Some(worker),
             tap,
+            tap_generation,
         }
     }
 
@@ -57,7 +59,7 @@ impl LivePreview {
                 log::error!("live preview worker panicked");
             }
         }
-        self.tap.disable();
+        self.tap.disable(self.tap_generation);
     }
 }
 
@@ -89,5 +91,49 @@ mod tests {
         tap.offer(&vec![8000; 3 * 16000]);
         std::thread::sleep(std::time::Duration::from_millis(600));
         assert_eq!(events.lock().unwrap().len(), after_stop);
+    }
+
+    #[test]
+    fn restarting_while_the_old_worker_finishes_a_pass_keeps_the_mic() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let tap = PreviewTap::default();
+        let config = |tap: &PreviewTap| PipelineConfig {
+            tap: tap.clone(),
+            system: None,
+            sample_rate: 16000,
+            channels: 1,
+        };
+        let (in_pass, pass_started) = mpsc::channel();
+        let old = LivePreview::start(
+            config(&tap),
+            Box::new(move |_samples: &[f32]| {
+                let _ = in_pass.send(());
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                PassResult::Text("a".to_string())
+            }),
+            Box::new(|_| {}),
+        );
+        tap.offer(&vec![8000; 3 * 16000]);
+        pass_started.recv().unwrap();
+
+        let stopping = std::thread::spawn(move || old.stop_and_join());
+        let heard = Arc::new(AtomicUsize::new(0));
+        let heard_by_runner = heard.clone();
+        let new = LivePreview::start(
+            config(&tap),
+            Box::new(move |samples: &[f32]| {
+                heard_by_runner.store(samples.len(), std::sync::atomic::Ordering::SeqCst);
+                PassResult::Text("b".to_string())
+            }),
+            Box::new(|_| {}),
+        );
+        stopping.join().unwrap();
+
+        tap.offer(&vec![8000; 3 * 16000]);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        new.stop_and_join();
+        assert!(heard.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 }
