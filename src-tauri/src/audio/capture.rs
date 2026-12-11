@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use super::activity::SpeakerActivity;
 use super::mix::mix_wav_files;
 use super::preview_tap::PreviewTap;
 use super::system::SystemAudio;
@@ -16,16 +17,25 @@ pub struct StopResult {
     pub system_audio: Option<SystemAudio>,
 }
 
+/// A finished recording: the mixed (or mic-only) WAV and, when both tracks
+/// were mixed, how loud each one was over time.
+pub struct FinalizedRecording {
+    pub path: PathBuf,
+    pub activity: Option<SpeakerActivity>,
+}
+
 /// Heavy phase of stopping: waits for the system audio capture to finish its
 /// file and mixes the WAV files. Safe to call from any thread (all fields are Send).
-pub fn finalize_recording(mut result: StopResult) -> Result<PathBuf, String> {
+pub fn finalize_recording(mut result: StopResult) -> Result<FinalizedRecording, String> {
     if let Some(system_audio) = result.system_audio.take() {
         system_audio.wait();
     }
 
+    let mut activity = None;
     if result.system_path.exists() {
         match mix_wav_files(&result.mic_path, &result.system_path, &result.output_path) {
-            Ok(()) => {
+            Ok(measured) => {
+                activity = Some(measured);
                 if let Err(e) = std::fs::remove_file(&result.mic_path) {
                     log::warn!(
                         "failed to remove temp mic file {:?}: {}",
@@ -53,7 +63,10 @@ pub fn finalize_recording(mut result: StopResult) -> Result<PathBuf, String> {
             .map_err(|e| format!("Failed to rename mic recording: {}", e))?;
     }
 
-    Ok(result.output_path)
+    Ok(FinalizedRecording {
+        path: result.output_path,
+        activity,
+    })
 }
 
 pub struct AudioCapture {

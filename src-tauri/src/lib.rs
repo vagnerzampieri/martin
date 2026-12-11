@@ -100,9 +100,11 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<PendingRecording, 
         preview.stop_and_join();
     }
 
-    let output_path = tauri::async_runtime::spawn_blocking(move || finalize_recording(stop_result))
+    let finalized = tauri::async_runtime::spawn_blocking(move || finalize_recording(stop_result))
         .await
         .map_err(|e| format!("Recording finalization failed: {}", e))??;
+    let output_path = finalized.path;
+    let _activity = finalized.activity;
 
     let duration_secs = transcribe::whisper::wav_duration_secs(&output_path)?;
     let file_path = output_path.to_string_lossy().to_string();

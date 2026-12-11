@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod capture;
 pub mod import;
 pub mod mix;
