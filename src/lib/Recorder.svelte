@@ -7,10 +7,13 @@
     import { formatDate, formatDuration } from "./format.js";
     import { finalizeProgress, beginFinalize } from "./finalizeProgress.js";
     import { recordingState, beginRecord, endRecord } from "./recordingState.js";
+    import { livePreview, emptyPreview, endRun } from "./livePreview.js";
+    import LivePreview from "./LivePreview.svelte";
 
     let processing = $state(false);
     let importing = $state(false);
     let error = $state("");
+    let previewOn = $state(false);
 
     /** @type {Array<{id: number, created_at: string, duration_secs: number}>} */
     let pendingRecordings = $state([]);
@@ -29,6 +32,11 @@
     }
 
     onMount(async () => {
+        try {
+            previewOn = await invoke("get_live_preview");
+        } catch (e) {
+            logError("livePreview", e);
+        }
         await loadPending();
         window.addEventListener("finalize:complete", handleFinalizeComplete);
         window.addEventListener("finalize:error", handleFinalizeError);
@@ -52,14 +60,49 @@
             error = "";
             await invoke("start_recording");
             beginRecord();
+            livePreview.set(emptyPreview());
         } catch (e) {
             error = String(e);
+            return;
+        }
+        if (previewOn) await startPreview();
+    }
+
+    // A preview that fails to start turns off for this recording only; the
+    // saved choice stays and the recording goes on.
+    async function startPreview() {
+        try {
+            await invoke("start_live_preview", { language: locale });
+        } catch (e) {
+            logError("livePreview", e);
+            error = String(e);
+            previewOn = false;
+        }
+    }
+
+    async function togglePreview() {
+        try {
+            await invoke("set_live_preview", { enabled: previewOn });
+        } catch (e) {
+            logError("livePreview", e);
+        }
+        if (!$recordingState.recording) return;
+        if (previewOn) {
+            await startPreview();
+        } else {
+            livePreview.update(endRun);
+            try {
+                await invoke("stop_live_preview");
+            } catch (e) {
+                logError("livePreview", e);
+            }
         }
     }
 
     async function stopRecording() {
         try {
             endRecord();
+            livePreview.update(endRun);
             processing = true;
             const pending = await invoke("stop_recording");
             pendingRecordings = [pending, ...pendingRecordings];
@@ -157,6 +200,13 @@
 
 </script>
 
+{#snippet previewToggle()}
+    <label class="preview-toggle">
+        <input type="checkbox" bind:checked={previewOn} onchange={togglePreview} />
+        <span>{t("livePreview")}</span>
+    </label>
+{/snippet}
+
 <div class="recorder">
     {#if $recordingState.recording}
         <div class="status recording">
@@ -166,6 +216,10 @@
         <button class="btn-stop" onclick={stopRecording}>
             {t("stopRecording")}
         </button>
+        {@render previewToggle()}
+        {#if previewOn}
+            <LivePreview />
+        {/if}
     {:else if processing}
         <div class="status processing">
             {t("processingAudio")}
@@ -180,6 +234,7 @@
             <button class="btn-import" onclick={importAudio}>
                 {t("importAudio")}
             </button>
+            {@render previewToggle()}
         {/if}
     {/if}
 
@@ -222,6 +277,14 @@
 </div>
 
 <style>
+    .preview-toggle {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        color: var(--text-muted);
+        cursor: pointer;
+    }
+
     .recorder {
         display: flex;
         flex-direction: column;
