@@ -592,6 +592,56 @@ mod tests {
         Transcriber::new(&model).expect("the small model is installed")
     }
 
+    /// Writes, per clip of `CV_DIR` (see scripts/audio-ctx-benchmark), the
+    /// full-window and sized-window transcriptions and their times to `OUT`.
+    #[test]
+    #[ignore = "needs the Whisper model and downloaded clips"]
+    fn audio_ctx_benchmark() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let dir = std::path::PathBuf::from(std::env::var("CV_DIR").expect("CV_DIR"));
+        let mut out = std::fs::File::create(std::env::var("OUT").expect("OUT")).unwrap();
+        let transcriber = installed_model();
+        let decoded = tempfile::tempdir().unwrap();
+        let list = std::fs::read_to_string(dir.join("transcripts.tsv")).unwrap();
+        let timed = |sized: bool, samples: &[f32]| {
+            let started = Instant::now();
+            let text = if sized {
+                transcriber.transcribe_dictation_clip(samples, "pt", None)
+            } else {
+                transcriber.transcribe_samples(samples, "pt", None)
+            };
+            (
+                text.unwrap().replace('\t', " "),
+                started.elapsed().as_millis(),
+            )
+        };
+        for (i, line) in list.lines().enumerate() {
+            let (name, reference) = line.split_once('\t').unwrap();
+            let wav = crate::audio::import::import_audio(&dir.join(name), decoded.path()).unwrap();
+            let samples = Transcriber::load_wav_as_mono_f32(&wav.wav_path).unwrap();
+            if i == 0 {
+                timed(false, &samples); // warm-up
+            }
+            // Alternate the order so neither setting always runs warm.
+            let (full, sized) = if i % 2 == 0 {
+                let full = timed(false, &samples);
+                (full, timed(true, &samples))
+            } else {
+                let sized = timed(true, &samples);
+                (timed(false, &samples), sized)
+            };
+            let secs = samples.len() as f64 / 16_000.0;
+            writeln!(
+                out,
+                "{name}\t{secs:.2}\t{reference}\t{}\t{}\t{}\t{}",
+                full.0, sized.0, full.1, sized.1
+            )
+            .unwrap();
+        }
+    }
+
     fn transcribe_silence_counting_abort_polls(
         abort_answer: bool,
     ) -> (Result<String, String>, usize) {
