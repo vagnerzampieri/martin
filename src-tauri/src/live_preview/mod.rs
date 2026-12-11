@@ -3,3 +3,4 @@
 //! `pw-record` file, and never stores anything.
 
 pub mod mixer;
+pub mod system_tail;
