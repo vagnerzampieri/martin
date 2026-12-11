@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::transcribe::segment::Segment;
 
+mod live_preview;
 mod prompt_templates;
 mod titles;
 pub use prompt_templates::PromptTemplate;
