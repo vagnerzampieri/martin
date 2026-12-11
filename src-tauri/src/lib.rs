@@ -1266,7 +1266,7 @@ fn transcribe_for_global(
     let prompt = glossary_prompt(&state.store);
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         take.transcriber
-            .transcribe_samples(samples, language, prompt.as_deref())
+            .transcribe_dictation_clip(samples, language, prompt.as_deref())
     }));
     put_back_transcriber(&state, take.transcriber);
     drop(take.claim);

@@ -85,6 +85,36 @@ impl Transcriber {
         language: &str,
         initial_prompt: Option<&str>,
     ) -> Result<String, String> {
+        self.run_samples(samples, language, initial_prompt, None)
+    }
+
+    /// Like `transcribe_samples`, with the encoder window sized to the
+    /// clip: a short global dictation then waits about a third as long.
+    pub fn transcribe_dictation_clip(
+        &self,
+        samples: &[f32],
+        language: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<String, String> {
+        let window = audio_ctx_for(samples.len());
+        log::debug!(
+            "dictation clip samples={} audio_ctx={:?}",
+            samples.len(),
+            window
+        );
+        transcribe_with_fallback(window, |audio_ctx| {
+            self.run_samples(samples, language, initial_prompt, audio_ctx)
+        })
+    }
+
+    /// `audio_ctx` of `None` is whisper's full 30 s window.
+    fn run_samples(
+        &self,
+        samples: &[f32],
+        language: &str,
+        initial_prompt: Option<&str>,
+        audio_ctx: Option<i32>,
+    ) -> Result<String, String> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(Self::default_thread_count());
         params.set_language(Some(language));
@@ -99,6 +129,9 @@ impl Transcriber {
         params.set_suppress_nst(true);
         if let Some(prompt) = initial_prompt {
             params.set_initial_prompt(prompt);
+        }
+        if let Some(audio_ctx) = audio_ctx {
+            params.set_audio_ctx(audio_ctx);
         }
 
         let mut state = self
@@ -268,9 +301,105 @@ pub fn wav_duration_secs(path: &Path) -> Result<f64, String> {
     Ok(reader.duration() as f64 / spec.sample_rate as f64)
 }
 
+/// Whisper's full window: 30 s of audio as 1500 encoder frames.
+const FULL_AUDIO_CTX: i32 = 1500;
+/// Below this, a clip keeps the full window: a ~1 s clip once came back
+/// empty with a sized one.
+const MIN_SIZED_SAMPLES: usize = 2 * 16_000;
+
+/// The encoder window for a clip of 16 kHz samples, `None` for the full
+/// one: twice the clip's 50 frames per second, plus 2 s of headroom. On
+/// 240 Common Voice sentences this kept the word error rate within noise
+/// of the full window (docs/superpowers/specs/2026-12-11-faster-short-dictations-design.md).
+pub fn audio_ctx_for(sample_count: usize) -> Option<i32> {
+    if sample_count < MIN_SIZED_SAMPLES {
+        return None;
+    }
+    let secs = sample_count as f64 / 16_000.0;
+    let audio_ctx = (100.0 * secs + 100.0) as i32;
+    (audio_ctx < FULL_AUDIO_CTX).then_some(audio_ctx)
+}
+
+/// Runs `run` with the sized window, and once more with the full window
+/// when the sized one heard nothing.
+pub fn transcribe_with_fallback(
+    audio_ctx: Option<i32>,
+    mut run: impl FnMut(Option<i32>) -> Result<String, String>,
+) -> Result<String, String> {
+    let text = run(audio_ctx)?;
+    if audio_ctx.is_some() && text.trim().is_empty() {
+        log::debug!("dictation clip empty with a sized window, retrying with the full one");
+        return run(None);
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clips_under_two_seconds_use_the_full_window() {
+        assert_eq!(audio_ctx_for(0), None);
+        assert_eq!(audio_ctx_for(31_999), None);
+    }
+
+    #[test]
+    fn the_window_grows_with_the_clip() {
+        assert_eq!(audio_ctx_for(32_000), Some(300));
+        assert_eq!(audio_ctx_for(48_000), Some(400));
+    }
+
+    #[test]
+    fn a_window_at_the_cap_is_the_full_window() {
+        assert_eq!(audio_ctx_for(14 * 16_000), None);
+        assert_eq!(audio_ctx_for(60 * 16_000), None);
+    }
+
+    /// Runs `transcribe_with_fallback` with canned results, returning its
+    /// result and the windows it asked for.
+    fn fallback_with(
+        ctx: Option<i32>,
+        answer: impl Fn(Option<i32>) -> Result<String, String>,
+    ) -> (Result<String, String>, Vec<Option<i32>>) {
+        let mut calls = Vec::new();
+        let result = transcribe_with_fallback(ctx, |window| {
+            calls.push(window);
+            answer(window)
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn a_sized_result_with_text_is_kept() {
+        let (result, calls) = fallback_with(Some(300), |_| Ok("oi".into()));
+        assert_eq!(result, Ok("oi".into()));
+        assert_eq!(calls, vec![Some(300)]);
+    }
+
+    #[test]
+    fn an_empty_sized_result_is_retried_with_the_full_window() {
+        let (result, calls) = fallback_with(Some(300), |window| match window {
+            Some(_) => Ok("  ".into()),
+            None => Ok("oi".into()),
+        });
+        assert_eq!(result, Ok("oi".into()));
+        assert_eq!(calls, vec![Some(300), None]);
+    }
+
+    #[test]
+    fn a_full_window_run_is_not_retried() {
+        let (result, calls) = fallback_with(None, |_| Ok(String::new()));
+        assert_eq!(result, Ok(String::new()));
+        assert_eq!(calls, vec![None]);
+    }
+
+    #[test]
+    fn a_failed_sized_run_is_not_retried() {
+        let (result, calls) = fallback_with(Some(300), |_| Err("boom".into()));
+        assert_eq!(result, Err("boom".into()));
+        assert_eq!(calls, vec![Some(300)]);
+    }
     use std::path::PathBuf;
 
     const EPSILON: f32 = 0.001;
@@ -461,6 +590,56 @@ mod tests {
         let model =
             PathBuf::from(home).join(".local/share/com.nuuvem.martin/models/ggml-small.bin");
         Transcriber::new(&model).expect("the small model is installed")
+    }
+
+    /// Writes, per clip of `CV_DIR` (see scripts/audio-ctx-benchmark), the
+    /// full-window and sized-window transcriptions and their times to `OUT`.
+    #[test]
+    #[ignore = "needs the Whisper model and downloaded clips"]
+    fn audio_ctx_benchmark() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let dir = std::path::PathBuf::from(std::env::var("CV_DIR").expect("CV_DIR"));
+        let mut out = std::fs::File::create(std::env::var("OUT").expect("OUT")).unwrap();
+        let transcriber = installed_model();
+        let decoded = tempfile::tempdir().unwrap();
+        let list = std::fs::read_to_string(dir.join("transcripts.tsv")).unwrap();
+        let timed = |sized: bool, samples: &[f32]| {
+            let started = Instant::now();
+            let text = if sized {
+                transcriber.transcribe_dictation_clip(samples, "pt", None)
+            } else {
+                transcriber.transcribe_samples(samples, "pt", None)
+            };
+            (
+                text.unwrap().replace('\t', " "),
+                started.elapsed().as_millis(),
+            )
+        };
+        for (i, line) in list.lines().enumerate() {
+            let (name, reference) = line.split_once('\t').unwrap();
+            let wav = crate::audio::import::import_audio(&dir.join(name), decoded.path()).unwrap();
+            let samples = Transcriber::load_wav_as_mono_f32(&wav.wav_path).unwrap();
+            if i == 0 {
+                timed(false, &samples); // warm-up
+            }
+            // Alternate the order so neither setting always runs warm.
+            let (full, sized) = if i % 2 == 0 {
+                let full = timed(false, &samples);
+                (full, timed(true, &samples))
+            } else {
+                let sized = timed(true, &samples);
+                (timed(false, &samples), sized)
+            };
+            let secs = samples.len() as f64 / 16_000.0;
+            writeln!(
+                out,
+                "{name}\t{secs:.2}\t{reference}\t{}\t{}\t{}\t{}",
+                full.0, sized.0, full.1, sized.1
+            )
+            .unwrap();
+        }
     }
 
     fn transcribe_silence_counting_abort_polls(
