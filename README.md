@@ -60,15 +60,15 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 
 - Linux with PipeWire (Ubuntu 22.10+, Fedora 36+, etc.)
 - `pw-record` and `wpctl` (included with PipeWire)
-- Rust 1.70+
-- Node.js 18+
+- Rust 1.94+
+- Node.js 22.17+
 
 ### System dependencies
 
 ```bash
 # Ubuntu/Debian
 sudo apt install -y libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libpulse-dev \
-  build-essential libssl-dev libayatana-appindicator3-dev librsvg2-dev pipewire
+  build-essential libayatana-appindicator3-dev librsvg2-dev pipewire
 ```
 
 ## Install
