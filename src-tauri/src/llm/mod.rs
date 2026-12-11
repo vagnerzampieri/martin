@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod choice;
 pub mod claude_cli;
 pub mod ollama;
@@ -24,6 +25,13 @@ impl LlmBackend {
         match self {
             LlmBackend::ClaudeCli => claude_cli::complete(prompt),
             LlmBackend::Ollama { model } => ollama::complete(ollama::DEFAULT_BASE, model, prompt),
+        }
+    }
+
+    pub fn converse(&self, prompt: &chat::ChatPrompt) -> Result<String, String> {
+        match self {
+            LlmBackend::ClaudeCli => claude_cli::complete(&prompt.text),
+            LlmBackend::Ollama { model } => ollama::converse(ollama::DEFAULT_BASE, model, prompt),
         }
     }
 }

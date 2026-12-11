@@ -26,11 +26,12 @@ use global_dictation::shared_transcriber::{
 };
 
 use audio::capture::{finalize_recording, AudioCapture};
-use db::store::{PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
+use db::store::{ChatMessage, PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
 use dictation::DictationSession;
 use live_preview::pipeline::{PassResult, PipelineConfig, PreviewEvent};
 use live_preview::system_tail::SystemTail;
 use live_preview::LivePreview;
+use llm::chat::{render_chat_prompt, ChatPrompt};
 use llm::choice::{self, AiStatus, Resolution};
 use llm::prompt::{render, DEFAULT_SUMMARY_PROMPT};
 use transcribe::cpu::check_cpu_support;
@@ -415,21 +416,38 @@ fn load_ai_choice(state: &State<'_, AppState>) -> Result<choice::Choice, String>
     choice::load(&store)
 }
 
-/// Picks the backend the same way `ai_status` reports it, then sends the prompt.
-fn complete_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
+/// Picks the backend the same way `ai_status` reports it.
+fn resolve_backend(choice: &choice::Choice) -> Result<llm::LlmBackend, String> {
     match choice::resolve(choice, &choice::detect()) {
-        Resolution::Ready(backend) => timed_complete(&backend, prompt),
+        Resolution::Ready(backend) => Ok(backend),
         Resolution::NeedsChoice => Err("needs_choice".to_string()),
         Resolution::Unavailable(reason) => Err(reason.code().to_string()),
     }
 }
 
+fn complete_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
+    let backend = resolve_backend(choice)?;
+    timed(&backend, prompt.chars().count(), || {
+        backend.complete(prompt)
+    })
+}
+
+fn converse_with_choice(choice: &choice::Choice, prompt: &ChatPrompt) -> Result<String, String> {
+    let backend = resolve_backend(choice)?;
+    timed(&backend, prompt.text.chars().count(), || {
+        backend.converse(prompt)
+    })
+}
+
 /// Logs sizes and time only: the prompt and the answer are the user's text.
-fn timed_complete(backend: &llm::LlmBackend, prompt: &str) -> Result<String, String> {
+fn timed(
+    backend: &llm::LlmBackend,
+    prompt_chars: usize,
+    call: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
     let started = std::time::Instant::now();
-    let result = backend.complete(prompt);
+    let result = call();
     let took_ms = started.elapsed().as_millis();
-    let prompt_chars = prompt.chars().count();
     match &result {
         Ok(answer) => log::info!(
             "llm {} prompt={} chars answer={} chars took={}ms",
@@ -494,6 +512,77 @@ async fn summarize_transcription(
     }
 
     Ok(summary)
+}
+
+fn checked_question(question: &str) -> Result<&str, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("empty_question".to_string());
+    }
+    Ok(question)
+}
+
+/// With no text there is nothing for the model to answer from.
+fn checked_transcript(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("empty_transcript".to_string());
+    }
+    Ok(())
+}
+
+/// A blank answer is not worth keeping, and keeping it would pair the
+/// question with nothing.
+fn checked_answer(answer: String) -> Result<String, String> {
+    if answer.trim().is_empty() {
+        return Err("empty_answer".to_string());
+    }
+    Ok(answer)
+}
+
+#[tauri::command]
+fn list_chat_messages(
+    state: State<'_, AppState>,
+    transcription_id: i64,
+) -> Result<Vec<ChatMessage>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_chat(transcription_id)
+}
+
+/// Answers `question` from the transcript and the earlier exchanges, and
+/// stores the question with its answer. On any error nothing is stored.
+#[tauri::command]
+async fn ask_about_transcription(
+    state: State<'_, AppState>,
+    transcription_id: i64,
+    question: String,
+) -> Result<Vec<ChatMessage>, String> {
+    let question = checked_question(&question)?.to_string();
+    let (text, history) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        (
+            store.get(transcription_id)?.text,
+            store.list_chat(transcription_id)?,
+        )
+    };
+    checked_transcript(&text)?;
+    let prompt = render_chat_prompt(&text, &history, &question);
+    let choice = load_ai_choice(&state)?;
+
+    let answer =
+        tauri::async_runtime::spawn_blocking(move || converse_with_choice(&choice, &prompt))
+            .await
+            .map_err(|e| format!("Chat task failed: {}", e))??;
+    let answer = checked_answer(answer)?;
+
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let (asked, answered) = store.save_chat_exchange(transcription_id, &question, &answer)?;
+    Ok(vec![asked, answered])
+}
+
+#[tauri::command]
+fn clear_chat(state: State<'_, AppState>, transcription_id: i64) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.clear_chat(transcription_id)
 }
 
 /// A rename to nothing would leave the history with a blank row.
@@ -1349,6 +1438,9 @@ pub fn run() {
             ai_status,
             set_ai_backend,
             summarize_transcription,
+            list_chat_messages,
+            ask_about_transcription,
+            clear_chat,
             rename_transcription,
             get_auto_titles,
             set_auto_titles,
@@ -1381,6 +1473,45 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blank_question_is_rejected() {
+        assert_eq!(checked_question("  \n"), Err("empty_question".to_string()));
+    }
+
+    #[test]
+    fn question_is_trimmed() {
+        assert_eq!(checked_question(" Oi? "), Ok("Oi?"));
+    }
+
+    #[test]
+    fn blank_transcript_is_rejected() {
+        assert_eq!(
+            checked_transcript(" \n "),
+            Err("empty_transcript".to_string())
+        );
+    }
+
+    #[test]
+    fn non_blank_transcript_passes() {
+        assert_eq!(checked_transcript("Alice falou."), Ok(()));
+    }
+
+    #[test]
+    fn blank_answer_is_rejected() {
+        assert_eq!(
+            checked_answer("  ".to_string()),
+            Err("empty_answer".to_string())
+        );
+    }
+
+    #[test]
+    fn non_blank_answer_passes() {
+        assert_eq!(
+            checked_answer("Alice.".to_string()),
+            Ok("Alice.".to_string())
+        );
+    }
+
     #[test]
     fn summary_prompt_uses_the_template() {
         let template = PromptTemplate {

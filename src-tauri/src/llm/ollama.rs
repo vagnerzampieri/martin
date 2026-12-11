@@ -3,6 +3,8 @@ use std::time::Duration;
 use reqwest::blocking::{Client, Response};
 use serde_json::{json, Value};
 
+use crate::llm::chat::ChatPrompt;
+
 /// Where Ollama listens by default.
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434";
 /// Context ceiling for a model whose metadata does not report one.
@@ -15,6 +17,13 @@ const SHOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// a cap a small model can keep generating long after it should have stopped.
 const ANSWER_TOKENS: u32 = 1024;
 const MIN_CONTEXT: u32 = 4096;
+/// Room for the conversation after the transcript. The chat context only
+/// grows in steps this large, because a different `num_ctx` makes Ollama
+/// reload the model and read the whole transcript again.
+const CHAT_HEADROOM: u32 = 8192;
+/// How long Ollama keeps the model, and with it what it already read,
+/// after a request: long enough to read an answer before asking again.
+const KEEP_ALIVE: &str = "30m";
 
 /// `timeout` bounds the whole request; `None` waits as long as Ollama keeps
 /// the connection open.
@@ -77,8 +86,7 @@ pub fn context_length(base: &str, model: &str) -> Result<Option<u32>, String> {
 /// Portuguese measured 3.0 chars/token; counting 2.5 leaves ~20% for denser
 /// text (numbers, names, other languages) and the chat template.
 pub fn context_window(prompt: &str, ceiling: u32) -> Result<u32, String> {
-    let prompt_tokens = u32::try_from(prompt.chars().count() * 2 / 5).unwrap_or(u32::MAX);
-    let needed = prompt_tokens
+    let needed = estimated_tokens(prompt.chars().count())
         .saturating_add(ANSWER_TOKENS)
         .div_ceil(1024)
         .saturating_mul(1024);
@@ -90,6 +98,31 @@ pub fn context_window(prompt: &str, ceiling: u32) -> Result<u32, String> {
     Ok(needed.max(MIN_CONTEXT.min(ceiling)))
 }
 
+fn estimated_tokens(chars: usize) -> u32 {
+    u32::try_from(chars * 2 / 5).unwrap_or(u32::MAX)
+}
+
+/// Context for a chat answer. It depends on the transcript, not on the
+/// whole prompt, so it stays the same while the conversation grows within
+/// `CHAT_HEADROOM` and Ollama keeps what it already read. A conversation
+/// that does not fit the model is refused, like a long summary.
+pub fn chat_window(fixed_chars: usize, total_chars: usize, ceiling: u32) -> Result<u32, String> {
+    let needed = estimated_tokens(total_chars).saturating_add(ANSWER_TOKENS);
+    if needed > ceiling {
+        return Err(format!(
+            "Conversation is too long for this model (needs about {needed} tokens, the model allows {ceiling})"
+        ));
+    }
+    let mut window = estimated_tokens(fixed_chars).saturating_add(ANSWER_TOKENS);
+    loop {
+        window = window.saturating_add(CHAT_HEADROOM);
+        let rounded = window.div_ceil(1024).saturating_mul(1024);
+        if rounded >= needed {
+            return Ok(rounded.min(ceiling));
+        }
+    }
+}
+
 pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<String, String> {
     let request = json!({
         "model": model,
@@ -97,6 +130,7 @@ pub fn chat(base: &str, model: &str, prompt: &str, num_ctx: u32) -> Result<Strin
         "stream": false,
         // A reasoning model would spend the answer's token budget thinking.
         "think": false,
+        "keep_alive": KEEP_ALIVE,
         "options": { "num_ctx": num_ctx, "num_predict": ANSWER_TOKENS },
     });
     // No overall timeout: on a CPU-only machine reading a one-hour transcript
@@ -120,7 +154,7 @@ fn parse_chat_response(status: reqwest::StatusCode, body: &Value) -> Result<Stri
     }
     if body["done_reason"] == "length" {
         return Err(format!(
-            "The model did not finish the summary within {ANSWER_TOKENS} tokens"
+            "The model did not finish the answer within {ANSWER_TOKENS} tokens"
         ));
     }
     body["message"]["content"]
@@ -134,6 +168,14 @@ pub fn complete(base: &str, model: &str, prompt: &str) -> Result<String, String>
     let ceiling = context_length(base, model)?.unwrap_or(UNKNOWN_CONTEXT_CEILING);
     let num_ctx = context_window(prompt, ceiling)?;
     chat(base, model, prompt, num_ctx)
+}
+
+/// Answers a chat prompt with `model`, keeping the context size stable
+/// across the questions of one conversation.
+pub fn converse(base: &str, model: &str, prompt: &ChatPrompt) -> Result<String, String> {
+    let ceiling = context_length(base, model)?.unwrap_or(UNKNOWN_CONTEXT_CEILING);
+    let num_ctx = chat_window(prompt.fixed_chars, prompt.text.chars().count(), ceiling)?;
+    chat(base, model, &prompt.text, num_ctx)
 }
 
 #[cfg(test)]
@@ -300,6 +342,7 @@ mod tests {
         assert_eq!(sent["think"], false);
         assert_eq!(sent["messages"][0]["role"], "user");
         assert_eq!(sent["messages"][0]["content"], "o prompt");
+        assert_eq!(sent["keep_alive"], "30m");
     }
 
     #[test]
@@ -317,6 +360,35 @@ mod tests {
         )]);
         let error = chat(&base, "m", "p", 4096).unwrap_err();
         assert!(error.contains("1024"), "{error}");
+        assert!(error.contains("answer"), "{error}");
+    }
+
+    #[test]
+    fn chat_window_reserves_headroom_after_the_transcript() {
+        // 10_000 chars ≈ 4000 tokens; 4000 + 1024 + 8192 = 13216, rounded up.
+        assert_eq!(chat_window(10_000, 10_000, 32768), Ok(13312));
+    }
+
+    #[test]
+    fn chat_window_stays_the_same_while_the_history_fits_the_headroom() {
+        assert_eq!(chat_window(10_000, 30_000, 32768), Ok(13312));
+    }
+
+    #[test]
+    fn chat_window_steps_up_when_the_history_outgrows_the_headroom() {
+        // 32_000 chars ≈ 12800 + 1024 > 13312; 4000 + 1024 + 16384 = 21408.
+        assert_eq!(chat_window(10_000, 32_000, 32768), Ok(21504));
+    }
+
+    #[test]
+    fn chat_window_is_capped_at_the_ceiling_when_the_prompt_fits() {
+        assert_eq!(chat_window(10_000, 10_000, 8192), Ok(8192));
+    }
+
+    #[test]
+    fn chat_window_refuses_a_conversation_above_the_ceiling() {
+        let error = chat_window(10_000, 25_000, 8192).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
     }
 
     const QWEN_SHOW: &str =
@@ -331,6 +403,19 @@ mod tests {
         let (line, body) = requests.recv().unwrap();
         assert!(line.starts_with("POST /api/chat"));
         assert_eq!(json(&body)["options"]["num_ctx"], 4096);
+    }
+
+    #[test]
+    fn converse_sends_the_chat_window() {
+        let (base, requests) = serve(vec![(200, QWEN_SHOW), (200, CHAT_OK)]);
+        let prompt = ChatPrompt {
+            text: "a".repeat(10_000),
+            fixed_chars: 10_000,
+        };
+        assert_eq!(converse(&base, "m", &prompt), Ok("ok".to_string()));
+        assert!(requests.recv().unwrap().0.starts_with("POST /api/show"));
+        let (_, body) = requests.recv().unwrap();
+        assert_eq!(json(&body)["options"]["num_ctx"], 13312);
     }
 
     #[test]

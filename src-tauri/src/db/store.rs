@@ -4,9 +4,11 @@ use std::path::Path;
 
 use crate::transcribe::segment::Segment;
 
+mod chat;
 mod live_preview;
 mod prompt_templates;
 mod titles;
+pub use chat::{ChatMessage, ChatRole};
 pub use prompt_templates::PromptTemplate;
 
 #[derive(Debug, Serialize, Clone)]
@@ -132,6 +134,7 @@ impl Store {
 
         ensure_search_index(&conn)?;
         prompt_templates::ensure_table(&conn)?;
+        chat::ensure_table(&conn)?;
 
         let store = Self { conn };
         store.seed_prompt_templates()?;
