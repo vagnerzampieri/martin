@@ -2,7 +2,7 @@
     import { invoke } from "@tauri-apps/api/core";
     import { t } from "./i18n.js";
     import { summaryButton } from "./aiStatus.js";
-    import { appendExchange, chatErrorKey, isSendKey } from "./chat.js";
+    import { appendExchange, chatErrorKey, isSendKey, pendingQuestion, trackPending } from "./chat.js";
     import { logError } from "./log.js";
 
     let { transcriptionId, transcriptText, aiStatus, onChooseBackend } = $props();
@@ -11,6 +11,8 @@
     let messages = $state([]);
     let question = $state("");
     let asking = $state(false);
+    /** The question being answered, shown until its answer arrives. */
+    let pendingText = $state("");
     let armedClear = $state(false);
     let error = $state("");
 
@@ -21,18 +23,45 @@
     );
     let canType = $derived(hasText && action.action !== "disabled" && !asking);
 
-    // Loads again when the view switches to another transcription.
-    $effect(() => {
-        const id = transcriptionId;
-        messages = [];
-        error = "";
-        armedClear = false;
+    /** @param {number} id */
+    function loadMessages(id) {
         invoke("list_chat_messages", { transcriptionId: id })
             .then((list) => {
                 if (id === transcriptionId) messages = list;
             })
             .catch((e) => logError("chat messages", e));
+    }
+
+    // Loads again when the view switches to another transcription. A question
+    // asked before the panel was last closed may still be on its way.
+    $effect(() => {
+        const id = transcriptionId;
+        messages = [];
+        error = "";
+        armedClear = false;
+        loadMessages(id);
+        const waiting = pendingQuestion(id);
+        if (waiting) awaitEarlierQuestion(id, waiting);
     });
+
+    /**
+     * @param {number} id
+     * @param {{ question: string, answer: Promise<any> }} waiting
+     */
+    async function awaitEarlierQuestion(id, waiting) {
+        asking = true;
+        pendingText = waiting.question;
+        try {
+            await waiting.answer;
+            if (id === transcriptionId) loadMessages(id);
+        } catch (e) {
+            if (id !== transcriptionId) return;
+            error = describe(e);
+            if (question.trim() === "") question = waiting.question;
+        } finally {
+            asking = false;
+        }
+    }
 
     /** @param {unknown} e */
     function describe(e) {
@@ -48,9 +77,14 @@
         if (!canType || question.trim() === "") return;
         const id = transcriptionId;
         asking = true;
+        pendingText = question;
         error = "";
         try {
-            const saved = await invoke("ask_about_transcription", { transcriptionId: id, question });
+            const saved = await trackPending(
+                id,
+                question,
+                invoke("ask_about_transcription", { transcriptionId: id, question })
+            );
             if (id !== transcriptionId) return;
             messages = appendExchange(messages, saved);
             question = "";
@@ -106,7 +140,7 @@
                 <li class="message {message.role}">{message.content}</li>
             {/each}
             {#if asking}
-                <li class="message user">{question}</li>
+                <li class="message user">{pendingText}</li>
                 <li class="message assistant thinking">
                     {t("chatThinking")}
                     <small>{t("chatSlowNote")}</small>

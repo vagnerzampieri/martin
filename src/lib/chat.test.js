@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendExchange, chatErrorKey, isSendKey } from "./chat.js";
+import { appendExchange, chatErrorKey, isSendKey, pendingQuestion, trackPending } from "./chat.js";
 import { translations } from "./i18n.js";
 
 describe("chatErrorKey", () => {
@@ -64,5 +64,37 @@ describe("translations", () => {
 
     it.each(["pt", "en"])("has every chat message in %s", (lang) => {
         for (const key of keys) expect(translations[lang][key], key).toBeTruthy();
+    });
+});
+
+describe("pending questions", () => {
+    /** @returns {{ promise: Promise<any>, resolve: (v: any) => void, reject: (e: any) => void }} */
+    function deferred() {
+        let resolve = (/** @type {any} */ _v) => {};
+        let reject = (/** @type {any} */ _e) => {};
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+    }
+
+    it("remembers a question until its answer arrives, for a view opened again", async () => {
+        const answer = deferred();
+        const tracked = trackPending(101, "Quem falou?", answer.promise);
+        expect(pendingQuestion(101)?.question).toBe("Quem falou?");
+        answer.resolve(["q", "a"]);
+        await expect(tracked).resolves.toEqual(["q", "a"]);
+        expect(pendingQuestion(101)).toBeNull();
+    });
+
+    it("forgets a failed question and still reports the failure", async () => {
+        const answer = deferred();
+        const tracked = trackPending(102, "Quando?", answer.promise);
+        answer.reject("no_backend");
+        await expect(tracked).rejects.toBe("no_backend");
+        expect(pendingQuestion(102)).toBeNull();
+    });
+
+    it("keeps questions apart per transcription", () => {
+        trackPending(103, "A?", deferred().promise);
+        expect(pendingQuestion(104)).toBeNull();
     });
 });
