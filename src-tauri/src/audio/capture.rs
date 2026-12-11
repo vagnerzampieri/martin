@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::mix::mix_wav_files;
+use super::preview_tap::PreviewTap;
 use super::system::SystemAudio;
 use super::wav_writer::{AudioWavWriter, WavWriterHandle};
 
@@ -63,6 +64,16 @@ pub struct AudioCapture {
     wav_writer: Option<AudioWavWriter>,
     system_audio: Option<SystemAudio>,
     write_error: Arc<AtomicBool>,
+    preview_tap: PreviewTap,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// What the microphone callback writes to.
+struct StreamSinks {
+    writer: WavWriterHandle,
+    error_flag: Arc<AtomicBool>,
+    tap: PreviewTap,
 }
 
 impl AudioCapture {
@@ -77,7 +88,24 @@ impl AudioCapture {
             wav_writer: None,
             system_audio: None,
             write_error: Arc::new(AtomicBool::new(false)),
+            preview_tap: PreviewTap::default(),
+            sample_rate: 0,
+            channels: 0,
         }
+    }
+
+    pub fn preview_tap(&self) -> PreviewTap {
+        self.preview_tap.clone()
+    }
+
+    /// Sample rate and channel count of both sources, once started.
+    pub fn format(&self) -> (u32, u16) {
+        (self.sample_rate, self.channels)
+    }
+
+    /// The system audio file, when its capture started.
+    pub fn system_audio_path(&self) -> Option<PathBuf> {
+        self.system_audio.as_ref().map(|_| self.system_path.clone())
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -93,6 +121,8 @@ impl AudioCapture {
 
         let sample_rate = mic_config.sample_rate().0;
         let channels = mic_config.channels();
+        self.sample_rate = sample_rate;
+        self.channels = channels;
 
         let wav_writer = AudioWavWriter::new(&self.mic_path, sample_rate, channels)?;
 
@@ -100,8 +130,11 @@ impl AudioCapture {
             &mic_device,
             &mic_config.clone().into(),
             mic_config.sample_format(),
-            wav_writer.writer_handle(),
-            self.write_error.clone(),
+            StreamSinks {
+                writer: wav_writer.writer_handle(),
+                error_flag: self.write_error.clone(),
+                tap: self.preview_tap.clone(),
+            },
         )?;
         mic_stream
             .play()
@@ -148,9 +181,15 @@ impl AudioCapture {
         device: &Device,
         config: &StreamConfig,
         sample_format: SampleFormat,
-        writer: WavWriterHandle,
-        error_flag: Arc<AtomicBool>,
+        sinks: StreamSinks,
     ) -> Result<Stream, String> {
+        let StreamSinks {
+            writer,
+            error_flag,
+            tap,
+        } = sinks;
+        let tap_i16 = tap.clone();
+        let tap_f32 = tap;
         let stream_error_flag = error_flag.clone();
         let err_callback = move |err: cpal::StreamError| {
             log::error!("Audio stream error: {}", err);
@@ -177,6 +216,7 @@ impl AudioCapture {
                                 }
                             }
                         }
+                        tap_i16.offer(data);
                     },
                     err_callback,
                     None,
@@ -202,6 +242,7 @@ impl AudioCapture {
                                 }
                             }
                         }
+                        tap_f32.offer_f32(data);
                     },
                     err_callback,
                     None,

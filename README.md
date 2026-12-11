@@ -27,6 +27,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Non-blocking stop** — stopping long recordings runs mixing in the background, UI stays responsive
 - **Record while transcribing** — start a new recording or import another file while a previous transcription is still finalizing; progress is shown as a non-modal banner at the top of the app and stays visible across tabs
 - **Cancel a transcription** — stop a transcription that is still running; the recording stays in the pending list
+- **Live transcription preview (opt-in)** — turn on **Show live transcription** / **Mostrar transcrição ao vivo** before or during a recording to see the text of both the mic and system audio as it is spoken; the preview is never saved, the stored transcription still comes from the full recording
 - **Timestamped segments** — each transcribed passage is stored with its start and end time, ready for subtitle export and speaker separation
 
 ### Dictation mode
@@ -102,9 +103,10 @@ The binary will be in `src-tauri/target/release/martin`.
 1. Open martin and select the **Record** tab
 2. Click **Start Recording** / **Iniciar Gravação**
 3. Have your meeting — both your mic and system audio are captured
-4. Click **Stop Recording** / **Parar Gravação** — recording appears in the pending list
-5. Click **Transcribe** / **Transcrever** on the pending item — wait for local transcription
-6. Done. Text is saved, audio is deleted.
+4. Optionally tick **Show live transcription** / **Mostrar transcrição ao vivo** to follow the text while you record (it uses extra CPU and needs the Whisper model)
+5. Click **Stop Recording** / **Parar Gravação** — recording appears in the pending list
+6. Click **Transcribe** / **Transcrever** on the pending item — wait for local transcription
+7. Done. Text is saved, audio is deleted.
 
 You can record multiple times before transcribing — each recording is tracked separately. Close and reopen the app; your pending recordings are still there.
 
@@ -180,6 +182,8 @@ Records two audio sources simultaneously:
 
 When you stop recording, both WAV files are mixed into a single file. If PipeWire is not available or the system audio is corrupt, martin falls back to microphone-only recording. The mixed file is saved as a pending recording and can be transcribed later.
 
+With the live preview on, a worker polls every 500 ms: it copies the mic samples from the capture callback, reads the system audio from the `pw-record` file as it grows, mixes both in memory and re-transcribes a window of at most 30 s. It takes the shared Whisper model only for each pass and skips the pass when another transcription holds it. The WAV files are not touched and the preview text is never stored.
+
 ### Dictation mode
 
 Captures microphone audio via cpal and transcribes in real time:
@@ -230,12 +234,15 @@ src-tauri/src/
 │   ├── capture.rs      # Mic (cpal) + system audio (pw-record)
 │   ├── import.rs       # Decode external audio files (Symphonia) → mono WAV
 │   ├── mix.rs          # WAV mixing (mic + system → single file)
+│   ├── preview_tap.rs  # Copy of mic samples for the live preview, only while it is on
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
 │   ├── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
 │   ├── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
+│   ├── store/live_preview.rs # Live preview toggle setting
 │   └── store/titles.rs # Auto titles setting and the rename-safe title update
 ├── dictation.rs        # Real-time mic capture + transcription loop + level/state emitter
+├── live_preview/       # Opt-in live transcript while recording: mixer, system file tail, window, worker
 ├── global_dictation/   # Push-to-talk: shortcut, mic, clipboard, paste key, service
 ├── model.rs            # Auto-download Whisper model with progress events
 ├── postprocess.rs      # Pure text normalization: voice commands, spacing, capitalization
@@ -261,6 +268,8 @@ src/
 │   ├── finalizeProgress.js # Cross-tab store + Tauri listeners for pending-file finalize
 │   ├── recordingState.js   # Cross-tab recording state (survives navigation between tabs)
 │   ├── Recorder.svelte # Recording controls + pending recordings list
+│   ├── LivePreview.svelte # Live preview panel while recording
+│   ├── livePreview.js  # Live preview text store and reducers
 │   ├── Dictation.svelte # Real-time dictation with state/level/provisional UI
 │   ├── GlobalDictationToggle.svelte # Global dictation switch + status
 │   ├── Glossary.svelte # Glossary modal

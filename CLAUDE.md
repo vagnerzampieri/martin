@@ -11,6 +11,7 @@ Recording uses two sources mixed into one WAV:
 - **System audio** — `pw-record` subprocess targeting default PipeWire sink (resolved via `wpctl inspect`)
 - On stop, both WAVs are mixed (`audio/mix.rs`) and the temp files deleted
 - Falls back to mic-only if PipeWire is unavailable
+- Optional live preview (`live_preview/`): taps the mic samples, tails the growing `.sys.wav`, and shows a transcript that is never stored; it never changes the recorded files
 
 ### i18n
 

@@ -44,6 +44,23 @@ pub fn app_acquire(cached: bool, holders: Holders) -> Acquire {
     }
 }
 
+/// The live preview never waits and never loads a second model: it takes a
+/// cached transcriber, loads one only when nobody holds any, and otherwise
+/// skips its pass (`Wait`).
+pub fn preview_acquire(cached: bool, holders: Holders) -> Acquire {
+    match (cached, holders) {
+        (true, _) => Acquire::Take,
+        (
+            false,
+            Holders {
+                global: false,
+                apps: 0,
+            },
+        ) => Acquire::Load,
+        (false, _) => Acquire::Wait,
+    }
+}
+
 /// Holder marks for the transcriber slot. Claims must be made while holding
 /// the slot lock, in the same critical section that decided Take or Load.
 #[derive(Default)]
@@ -153,6 +170,18 @@ pub fn try_take_for_app<T>(
 ) -> Result<Option<(AppClaim, Option<T>)>, String> {
     let mut slot = slot.lock().map_err(|e| e.to_string())?;
     if app_acquire(slot.is_some(), marks.holders()) == Acquire::Wait {
+        return Ok(None);
+    }
+    Ok(Some((HolderMarks::claim_app(marks), slot.take())))
+}
+
+/// For the live preview: like `try_take_for_app`, with `preview_acquire`.
+pub fn try_take_for_preview<T>(
+    slot: &Mutex<Option<T>>,
+    marks: &Arc<HolderMarks>,
+) -> Result<Option<(AppClaim, Option<T>)>, String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if preview_acquire(slot.is_some(), marks.holders()) == Acquire::Wait {
         return Ok(None);
     }
     Ok(Some((HolderMarks::claim_app(marks), slot.take())))
@@ -320,5 +349,28 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(marks.holders(), holders(false, 0));
+    }
+
+    #[test]
+    fn preview_takes_a_cached_transcriber() {
+        assert_eq!(preview_acquire(true, holders(false, 1)), Acquire::Take);
+    }
+
+    #[test]
+    fn preview_loads_only_when_nobody_holds_one() {
+        assert_eq!(preview_acquire(false, holders(false, 0)), Acquire::Load);
+    }
+
+    #[test]
+    fn preview_skips_when_the_slot_is_empty_and_held() {
+        assert_eq!(preview_acquire(false, holders(true, 0)), Acquire::Wait);
+        assert_eq!(preview_acquire(false, holders(false, 1)), Acquire::Wait);
+    }
+
+    #[test]
+    fn try_take_for_preview_returns_none_while_an_app_holds_it() {
+        let (slot, marks) = slot_with(None);
+        let _job = HolderMarks::claim_app(&marks);
+        assert!(try_take_for_preview(&slot, &marks).unwrap().is_none());
     }
 }
