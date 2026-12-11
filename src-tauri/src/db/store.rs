@@ -180,8 +180,16 @@ impl Store {
             .map_err(|e| format!("Failed to commit transcription: {}", e))
     }
 
-    // Read by the export (#2) and speaker (#3) features; tests use it today.
-    #[allow(dead_code)]
+    /// What a prompt about the transcription reads: the You/Others dialogue
+    /// when its segments are labelled, the plain text otherwise.
+    pub fn prompt_text(&self, id: i64) -> Result<String, String> {
+        let segments = self.list_segments(id)?;
+        match crate::transcribe::speakers::dialogue(&segments) {
+            Some(dialogue) => Ok(dialogue),
+            None => Ok(self.get(id)?.text),
+        }
+    }
+
     pub fn list_segments(&self, transcription_id: i64) -> Result<Vec<Segment>, String> {
         let mut stmt = self
             .conn
@@ -1367,6 +1375,36 @@ mod tests {
             store.pending_speaker_activity(id).unwrap(),
             Some(some_activity())
         );
+    }
+
+    #[test]
+    fn prompt_text_is_the_dialogue_when_labelled() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let segments = [
+            Segment {
+                speaker: Some(Speaker::You),
+                ..seg(0, 1000, "Oi.")
+            },
+            Segment {
+                speaker: Some(Speaker::Others),
+                ..seg(1000, 2000, "Olá.")
+            },
+        ];
+        store
+            .complete_with_segments(id, "Oi. Olá.", 2.0, &segments)
+            .unwrap();
+        assert_eq!(store.prompt_text(id).unwrap(), "Você: Oi.\n\nOutros: Olá.");
+    }
+
+    #[test]
+    fn prompt_text_is_the_text_otherwise() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        store
+            .complete_with_segments(id, "Oi. Olá.", 2.0, &[seg(0, 1000, "Oi. Olá.")])
+            .unwrap();
+        assert_eq!(store.prompt_text(id).unwrap(), "Oi. Olá.");
     }
 
     #[test]

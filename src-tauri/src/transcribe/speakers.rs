@@ -31,6 +31,35 @@ pub fn label_segments(segments: &[Segment], activity: &SpeakerActivity) -> Vec<S
         .collect()
 }
 
+/// The transcript as turns, `"Você: …"` / `"Outros: …"` separated by a
+/// blank line, for the prompts of summaries and the chat; none when no
+/// segment has a speaker. A segment without one continues the current
+/// turn, and those before the first label form a paragraph of their own.
+pub fn dialogue(segments: &[Segment]) -> Option<String> {
+    if segments.iter().all(|s| s.speaker.is_none()) {
+        return None;
+    }
+    let mut turns: Vec<(Option<Speaker>, String)> = Vec::new();
+    for segment in segments {
+        match turns.last_mut() {
+            Some((speaker, text)) if segment.speaker.is_none() || segment.speaker == *speaker => {
+                text.push(' ');
+                text.push_str(&segment.text);
+            }
+            _ => turns.push((segment.speaker, segment.text.clone())),
+        }
+    }
+    let turns: Vec<String> = turns
+        .into_iter()
+        .map(|(speaker, text)| match speaker {
+            Some(Speaker::You) => format!("Você: {text}"),
+            Some(Speaker::Others) => format!("Outros: {text}"),
+            None => text,
+        })
+        .collect();
+    Some(turns.join("\n\n"))
+}
+
 /// The frames from the segment's start to its end, inclusive, clipped to
 /// the frames that exist; empty for reversed or out-of-range times.
 fn covered_frames<'a>(segment: &Segment, frames: &'a [FrameLevels]) -> &'a [FrameLevels] {
@@ -87,6 +116,51 @@ mod tests {
 
     fn speakers(segments: &[Segment]) -> Vec<Option<Speaker>> {
         segments.iter().map(|s| s.speaker).collect()
+    }
+
+    fn said(speaker: Option<Speaker>, text: &str) -> Segment {
+        Segment {
+            text: text.into(),
+            speaker,
+            ..seg(0, 0)
+        }
+    }
+
+    #[test]
+    fn no_labels_means_no_dialogue() {
+        assert_eq!(dialogue(&[said(None, "a"), said(None, "b")]), None);
+    }
+
+    #[test]
+    fn consecutive_segments_of_a_speaker_form_one_turn() {
+        let segments = [
+            said(Some(Speaker::You), "a"),
+            said(Some(Speaker::You), "b"),
+            said(Some(Speaker::Others), "c"),
+        ];
+        assert_eq!(
+            dialogue(&segments).as_deref(),
+            Some("Você: a b\n\nOutros: c")
+        );
+    }
+
+    #[test]
+    fn unlabelled_segments_continue_the_turn() {
+        let segments = [
+            said(Some(Speaker::Others), "a"),
+            said(None, "b"),
+            said(Some(Speaker::You), "c"),
+        ];
+        assert_eq!(
+            dialogue(&segments).as_deref(),
+            Some("Outros: a b\n\nVocê: c")
+        );
+    }
+
+    #[test]
+    fn leading_unlabelled_segments_have_no_prefix() {
+        let segments = [said(None, "x"), said(Some(Speaker::You), "y")];
+        assert_eq!(dialogue(&segments).as_deref(), Some("x\n\nVocê: y"));
     }
 
     #[test]

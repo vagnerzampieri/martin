@@ -495,7 +495,7 @@ async fn summarize_transcription(
 ) -> Result<String, String> {
     let (text, template) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        (store.get(id)?.text, store.summary_template(template_id)?)
+        (store.prompt_text(id)?, store.summary_template(template_id)?)
     };
     let choice = load_ai_choice(&state)?;
     let prompt = summary_prompt(template.as_ref(), &text);
@@ -565,7 +565,7 @@ async fn ask_about_transcription(
     let (text, history) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         (
-            store.get(transcription_id)?.text,
+            store.prompt_text(transcription_id)?,
             store.list_chat(transcription_id)?,
         )
     };
