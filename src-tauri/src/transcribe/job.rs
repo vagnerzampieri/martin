@@ -549,6 +549,7 @@ mod tests {
             start_ms: 0,
             end_ms: 900,
             text: text.into(),
+            speaker: None,
         }
     }
 
@@ -557,6 +558,7 @@ mod tests {
             start_ms,
             end_ms,
             text: text.into(),
+            speaker: None,
         }
     }
 

@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
-use crate::transcribe::segment::Segment;
+use crate::transcribe::segment::{Segment, Speaker};
 
 mod chat;
 mod live_preview;
@@ -174,16 +174,18 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT start_ms, end_ms, text FROM transcription_segments
+                "SELECT start_ms, end_ms, text, speaker FROM transcription_segments
                  WHERE transcription_id = ?1 ORDER BY start_ms, id",
             )
             .map_err(|e| format!("Failed to prepare segment query: {}", e))?;
         let rows = stmt
             .query_map(params![transcription_id], |r| {
+                let speaker: Option<String> = r.get(3)?;
                 Ok(Segment {
                     start_ms: r.get(0)?,
                     end_ms: r.get(1)?,
                     text: r.get(2)?,
+                    speaker: speaker.as_deref().and_then(Speaker::parse),
                 })
             })
             .map_err(|e| format!("Failed to list segments: {}", e))?
@@ -602,12 +604,18 @@ fn replace_segments(
     .map_err(|e| format!("Failed to clear segments: {}", e))?;
     let mut insert = tx
         .prepare(
-            "INSERT INTO transcription_segments (transcription_id, start_ms, end_ms, text) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO transcription_segments (transcription_id, start_ms, end_ms, text, speaker) VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .map_err(|e| format!("Failed to prepare segment insert: {}", e))?;
     for s in segments {
         insert
-            .execute(params![transcription_id, s.start_ms, s.end_ms, s.text])
+            .execute(params![
+                transcription_id,
+                s.start_ms,
+                s.end_ms,
+                s.text,
+                s.speaker.map(Speaker::as_str)
+            ])
             .map_err(|e| format!("Failed to save segment: {}", e))?;
     }
     Ok(())
@@ -1232,6 +1240,7 @@ mod tests {
             start_ms,
             end_ms,
             text: text.into(),
+            speaker: None,
         }
     }
 
@@ -1260,6 +1269,30 @@ mod tests {
         assert_eq!(t.text, "Olá mundo.");
         assert_eq!(t.status, "complete");
         assert_eq!(t.duration_secs, 3.0);
+        assert_eq!(store.list_segments(id).unwrap(), segments.to_vec());
+    }
+
+    #[test]
+    fn segments_keep_their_speaker() {
+        use crate::transcribe::segment::Speaker;
+        let (store, _temp_file) = create_temp_store();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let segments = [
+            Segment {
+                speaker: Some(Speaker::You),
+                ..seg(0, 1000, "Oi")
+            },
+            Segment {
+                speaker: Some(Speaker::Others),
+                ..seg(1000, 2000, "Olá")
+            },
+            seg(2000, 3000, "tchau"),
+        ];
+
+        store
+            .complete_with_segments(id, "Oi Olá tchau", 3.0, &segments)
+            .unwrap();
+
         assert_eq!(store.list_segments(id).unwrap(), segments.to_vec());
     }
 
