@@ -34,6 +34,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 arboard = { version = "3", default-features = false }
 enigo = "0.6"
 reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
+tauri-plugin-log = "~2.9.2"
+log = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

@@ -64,7 +64,7 @@ fn write_both(clipboard: &mut dyn Clipboard, text: &str) -> Result<(), String> {
         .map_err(|e| lost_text_message(&e, text))?;
     // Best-effort: CLIPBOARD already holds the text, so paste can proceed.
     if let Err(e) = clipboard.write_text(Selection::Primary, text) {
-        eprintln!("[martin] primary selection write failed: {e}");
+        log::warn!("primary selection write failed: {e}");
     }
     Ok(())
 }
@@ -77,7 +77,7 @@ fn restore(clipboard: &mut dyn Clipboard, previous: Previous, dictated: &str) {
     ];
     for (selection, previous) in selections {
         if let Err(e) = restore_if_untouched(clipboard, selection, previous, dictated) {
-            eprintln!("[martin] {selection:?} restore failed: {e}");
+            log::warn!("{selection:?} restore failed: {e}");
         }
     }
 }

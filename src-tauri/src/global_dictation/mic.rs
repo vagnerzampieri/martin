@@ -71,7 +71,7 @@ fn build_stream(
     config: &StreamConfig,
     samples: SharedSamples,
 ) -> Result<Stream, String> {
-    let on_error = |err| eprintln!("Global dictation stream error: {}", err);
+    let on_error = |err| log::error!("Global dictation stream error: {}", err);
     let stream = match format {
         SampleFormat::I16 => device.build_input_stream(
             config,

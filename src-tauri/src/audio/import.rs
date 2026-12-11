@@ -34,7 +34,7 @@ impl Drop for PartialFileGuard<'_> {
 }
 
 pub fn import_audio(source: &Path, dest_dir: &Path) -> Result<Imported, String> {
-    eprintln!("[martin] import_audio: decoding {}", source.display());
+    log::info!("import_audio: decoding {}", source.display());
     let file = File::open(source).map_err(|e| format!("Failed to open file: {}", e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -141,8 +141,8 @@ pub fn import_audio(source: &Path, dest_dir: &Path) -> Result<Imported, String> 
     }
 
     let duration_secs = wav_duration_secs(&wav_path)?;
-    eprintln!(
-        "[martin] import_audio: wrote {} mono samples (~{:.1}s) at {}Hz -> {}",
+    log::info!(
+        "import_audio: wrote {} mono samples (~{:.1}s) at {}Hz -> {}",
         samples_written,
         duration_secs,
         header_rate,

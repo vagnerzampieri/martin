@@ -26,23 +26,25 @@ pub fn finalize_recording(mut result: StopResult) -> Result<PathBuf, String> {
         match mix_wav_files(&result.mic_path, &result.system_path, &result.output_path) {
             Ok(()) => {
                 if let Err(e) = std::fs::remove_file(&result.mic_path) {
-                    eprintln!(
-                        "Warning: failed to remove temp mic file {:?}: {}",
-                        result.mic_path, e
+                    log::warn!(
+                        "failed to remove temp mic file {:?}: {}",
+                        result.mic_path,
+                        e
                     );
                 }
             }
             Err(e) => {
                 // Mix failed (format mismatch, corrupt system audio) — fall back to mic-only
-                eprintln!("Warning: mix failed ({}), using mic-only recording", e);
+                log::warn!("mix failed ({}), using mic-only recording", e);
                 std::fs::rename(&result.mic_path, &result.output_path)
                     .map_err(|e| format!("Failed to rename mic recording: {}", e))?;
             }
         }
         if let Err(e) = std::fs::remove_file(&result.system_path) {
-            eprintln!(
-                "Warning: failed to remove temp system file {:?}: {}",
-                result.system_path, e
+            log::warn!(
+                "failed to remove temp system file {:?}: {}",
+                result.system_path,
+                e
             );
         }
     } else {
@@ -111,7 +113,7 @@ impl AudioCapture {
         match SystemAudio::start(&self.system_path, sample_rate, channels) {
             Some(system_audio) => self.system_audio = Some(system_audio),
             None => {
-                eprintln!("Warning: system audio capture unavailable, recording mic only");
+                log::warn!("system audio capture unavailable, recording mic only");
             }
         }
 
@@ -151,7 +153,7 @@ impl AudioCapture {
     ) -> Result<Stream, String> {
         let stream_error_flag = error_flag.clone();
         let err_callback = move |err: cpal::StreamError| {
-            eprintln!("Audio stream error: {}", err);
+            log::error!("Audio stream error: {}", err);
             stream_error_flag.store(true, Ordering::Release);
         };
 

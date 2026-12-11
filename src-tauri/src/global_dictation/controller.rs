@@ -83,7 +83,7 @@ impl Drop for ActiveHotkey {
             Self::Portal { .. } => {}
             Self::Plugin(app) => {
                 if let Err(e) = hotkey::stop_plugin(app) {
-                    eprintln!("[martin] global dictation: unregister shortcut failed: {e}");
+                    log::warn!("global dictation: unregister shortcut failed: {e}");
                 }
             }
         }
@@ -154,7 +154,7 @@ pub fn restore_wanted(app: &AppHandle) -> bool {
 /// Emitted under the toggle lock, so events arrive in toggle order.
 fn emit_status(app: &AppHandle) {
     if let Err(e) = app.emit(STATUS_EVENT, status(app)) {
-        eprintln!("[martin] global dictation: status emit failed: {e}");
+        log::warn!("global dictation: status emit failed: {e}");
     }
 }
 
@@ -306,7 +306,7 @@ async fn connect_portal_paste_key(
     let (key, token) = paste_key::PortalPasteKey::connect(saved_token).await?;
     if let Some(token) = token {
         if let Err(e) = write_setting(store, TOKEN_KEY, &token) {
-            eprintln!("[martin] global dictation: saving restore token failed: {e}");
+            log::warn!("global dictation: saving restore token failed: {e}");
         }
     }
     Ok(Box::new(key))
@@ -321,7 +321,7 @@ fn emitter(app: &AppHandle) -> Box<dyn Fn(StatePayload) + Send> {
             }
         }
         if let Err(e) = app.emit(STATE_EVENT, payload) {
-            eprintln!("[martin] global dictation: emit failed: {e}");
+            log::warn!("global dictation: emit failed: {e}");
         }
     })
 }
@@ -347,7 +347,7 @@ pub fn notify(app: &AppHandle, body: &str) {
         .body(body)
         .show();
     if let Err(e) = shown {
-        eprintln!("[martin] notification failed: {e}");
+        log::warn!("notification failed: {e}");
     }
 }
 

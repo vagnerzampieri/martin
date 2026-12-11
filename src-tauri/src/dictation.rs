@@ -152,7 +152,7 @@ impl DictationSession {
                             }
                         }
                     },
-                    |err| eprintln!("Dictation stream error: {}", err),
+                    |err| log::error!("Dictation stream error: {}", err),
                     None,
                 )
                 .map_err(|e| format!("Failed to build input stream: {}", e))?,
@@ -180,7 +180,7 @@ impl DictationSession {
                             }
                         }
                     },
-                    |err| eprintln!("Dictation stream error: {}", err),
+                    |err| log::error!("Dictation stream error: {}", err),
                     None,
                 )
                 .map_err(|e| format!("Failed to build input stream: {}", e))?,
@@ -258,7 +258,7 @@ impl DictationSession {
         }
         if let Some(writer) = self.wav_writer.take() {
             if let Err(e) = writer.finalize() {
-                eprintln!("[dictation] failed to finalize WAV: {}", e);
+                log::error!("dictation: failed to finalize WAV: {}", e);
             }
         }
     }
@@ -447,7 +447,7 @@ pub fn run_transcription_loop(
             match transcriber.transcribe_samples(&mono_16k, language, initial_prompt.as_deref()) {
                 Ok(text) => text.trim().to_string(),
                 Err(e) => {
-                    eprintln!("Dictation transcription error: {}", e);
+                    log::warn!("Dictation transcription error: {}", e);
                     String::new()
                 }
             };

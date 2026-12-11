@@ -122,15 +122,32 @@ fn next_event(
 }
 
 fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) {
-    let held_ms = (deps.now_ms)().saturating_sub(pressed_at);
+    let released_at = (deps.now_ms)();
+    let held_ms = released_at.saturating_sub(pressed_at);
     let transcribed = stop_and_transcribe(deps, held_ms);
+    let transcribe_ms = (deps.now_ms)().saturating_sub(released_at);
     // Drained before delivering: events queued during transcription are
     // stale, but a press after the text appears (while the clipboard
     // restore waits) is the next dictation and must not be lost.
     while rx.try_recv().is_ok() {}
     match transcribed {
-        Some(Ok(dictated)) => deliver_text(deps, &dictated),
-        Some(Err(message)) => emit_state(deps, "error", Some(message)),
+        Some(Ok(dictated)) => {
+            let timing = CycleTiming {
+                held_ms,
+                transcribe_ms,
+                released_at,
+            };
+            deliver_text(deps, &dictated, timing)
+        }
+        Some(Err(message)) => {
+            log::error!(
+                "global dictation held={}ms transcribe={}ms outcome=failed: {}",
+                held_ms,
+                transcribe_ms,
+                message
+            );
+            emit_state(deps, "error", Some(message))
+        }
         None => {}
     }
     emit_state(deps, "idle", None);
@@ -167,9 +184,30 @@ fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedT
 const WAITED_REASON: &str =
     "waited for the transcriber, not pasting into a window that may have changed";
 
-fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
+/// When one push-to-talk happened, for its timing line.
+struct CycleTiming {
+    held_ms: u64,
+    transcribe_ms: u64,
+    released_at: u64,
+}
+
+/// `delivered_at` is when the text reached the user, before the clipboard
+/// restore wait that follows a paste.
+fn log_cycle(timing: &CycleTiming, delivered_at: u64, chars: usize, outcome: &str) {
+    log::info!(
+        "global dictation held={}ms transcribe={}ms total={}ms chars={} outcome={}",
+        timing.held_ms,
+        timing.transcribe_ms,
+        delivered_at.saturating_sub(timing.released_at),
+        chars,
+        outcome
+    );
+}
+
+fn deliver_text(deps: &mut Deps, dictated: &DictatedText, timing: CycleTiming) {
     let text = dictated.text.trim();
     if text.is_empty() {
+        log_cycle(&timing, (deps.now_ms)(), 0, "empty");
         return;
     }
     let key = if dictated.waited {
@@ -177,7 +215,24 @@ fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
     } else {
         deps.paste_key.as_deref().map(|k| k as &dyn PasteKey)
     };
-    match deliver(text, &mut *deps.clipboard, key, &*deps.wait) {
+    // A paste waits before restoring the clipboard; the text is already in
+    // place when that wait starts, so the cycle ends there.
+    let pasted_at = std::cell::Cell::new(None);
+    let now_ms = &deps.now_ms;
+    let restore_wait = &deps.wait;
+    let wait = |ms: u64| {
+        pasted_at.set(Some(now_ms()));
+        restore_wait(ms)
+    };
+    let delivered = deliver(text, &mut *deps.clipboard, key, &wait);
+    let outcome = match &delivered {
+        Ok(Delivery::Pasted) => "pasted",
+        Ok(Delivery::CopiedOnly { .. }) => "copied",
+        Err(_) => "failed",
+    };
+    let delivered_at = pasted_at.get().unwrap_or_else(|| (deps.now_ms)());
+    log_cycle(&timing, delivered_at, text.chars().count(), outcome);
+    match delivered {
         Ok(Delivery::Pasted) => {}
         Ok(Delivery::CopiedOnly { .. }) if dictated.waited => (deps.notify)(WAITED_REASON),
         Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),
@@ -519,6 +574,52 @@ mod tests {
         h.finish();
         assert_eq!(h.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.clipboard.writes().len(), 1);
+    }
+
+    /// Lets a hook that is built before the harness move its clock.
+    fn clock_slot() -> Arc<Mutex<Option<Arc<AtomicU64>>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    fn advance(slot: &Arc<Mutex<Option<Arc<AtomicU64>>>>, ms: u64) {
+        if let Some(clock) = slot.lock().unwrap().as_ref() {
+            clock.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_failed_transcription_logs_the_cycle_and_the_error() {
+        crate::test_log::install();
+        let mut h = harness(Setup {
+            transcribe_error: Some("cycle-failure-marker"),
+            ..Default::default()
+        });
+        h.press_hold_release(1000);
+        h.finish();
+        let lines = crate::test_log::lines_containing("cycle-failure-marker");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("ERROR"), "{lines:?}");
+        assert!(lines[0].contains("outcome=failed"), "{lines:?}");
+        assert!(lines[0].contains("held=1000ms"), "{lines:?}");
+    }
+
+    #[test]
+    fn pasted_total_stops_when_the_text_is_pasted() {
+        crate::test_log::install();
+        let slot = clock_slot();
+        let (on_transcribe_slot, on_wait_slot) = (slot.clone(), slot.clone());
+        let mut h = harness(Setup {
+            on_transcribe: Box::new(move || advance(&on_transcribe_slot, 4321)),
+            on_wait: Box::new(move || advance(&on_wait_slot, 500)),
+            ..Default::default()
+        });
+        *slot.lock().unwrap() = Some(h.clock.clone());
+        h.press_hold_release(1000);
+        h.finish();
+        let lines = crate::test_log::lines_containing("transcribe=4321ms");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("total=4321ms"), "{lines:?}");
+        assert!(lines[0].contains("outcome=pasted"), "{lines:?}");
     }
 
     #[test]

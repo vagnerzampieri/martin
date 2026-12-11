@@ -10,6 +10,7 @@
     import { aiSettingsVersion, summaryButton, summaryErrorKey } from "./aiStatus.js";
     import AiSettings from "./AiSettings.svelte";
     import { applyTitle } from "./titles.js";
+    import { logError } from "./log.js";
 
     let { onSelect, initialQuery = "" } = $props();
 
@@ -103,7 +104,7 @@
         try {
             aiStatus = await invoke("ai_status");
         } catch (e) {
-            console.error("Failed to check the AI backend:", e);
+            logError("ai status", e);
             aiStatus = null;
         }
     }

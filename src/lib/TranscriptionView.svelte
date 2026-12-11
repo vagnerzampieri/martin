@@ -9,6 +9,7 @@
     import AiSettings from "./AiSettings.svelte";
     import { pickerSelection, templatesVersion } from "./promptTemplates.js";
     import { canSaveTitle, titleErrorKey } from "./titles.js";
+    import { logError } from "./log.js";
 
     let { transcription, onBack, highlight = "" } = $props();
 
@@ -106,7 +107,7 @@
         try {
             aiStatus = await invoke("ai_status");
         } catch (e) {
-            console.error("Failed to check the AI backend:", e);
+            logError("ai status", e);
             aiStatus = null;
         }
     }
@@ -124,7 +125,7 @@
             templates = list.templates;
             selectedTemplateId = pickerSelection(selectedTemplateId, list);
         } catch (e) {
-            console.error("Failed to load prompt templates:", e);
+            logError("prompt templates", e);
             templates = [];
             selectedTemplateId = null;
         }
