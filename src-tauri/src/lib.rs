@@ -28,6 +28,9 @@ use global_dictation::shared_transcriber::{
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
 use dictation::DictationSession;
+use live_preview::pipeline::{PassResult, PipelineConfig, PreviewEvent};
+use live_preview::system_tail::SystemTail;
+use live_preview::LivePreview;
 use llm::choice::{self, AiStatus, Resolution};
 use llm::prompt::{render, DEFAULT_SUMMARY_PROMPT};
 use transcribe::cpu::check_cpu_support;
@@ -37,7 +40,11 @@ use transcribe::whisper::Transcriber;
 
 /// Wrapper to allow AudioCapture (which contains cpal::Stream, a !Send type)
 /// to be stored in Tauri managed state. Access is serialized through a Mutex.
-struct SendableCapture(Option<AudioCapture>);
+/// The live preview sits next to the capture it reads from.
+struct SendableCapture {
+    capture: Option<AudioCapture>,
+    preview: Option<LivePreview>,
+}
 
 // SAFETY: AudioCapture is only accessed through a Mutex, serializing all access.
 // cpal::Stream is !Send only as a precaution on some platforms; our usage is safe
@@ -61,7 +68,7 @@ pub struct AppState {
 #[tauri::command]
 fn start_recording(state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
-    if guard.0.is_some() {
+    if guard.capture.is_some() {
         return Err("Recording already in progress".to_string());
     }
 
@@ -73,7 +80,7 @@ fn start_recording(state: State<'_, AppState>) -> Result<(), String> {
 
     let mut capture = AudioCapture::new(audio_path.clone());
     capture.start()?;
-    guard.0 = Some(capture);
+    guard.capture = Some(capture);
 
     log::info!("start_recording path={}", audio_path.display());
     Ok(())
@@ -81,11 +88,16 @@ fn start_recording(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn stop_recording(state: State<'_, AppState>) -> Result<PendingRecording, String> {
-    let stop_result = {
+    stop_preview(&state).await?;
+    let (stop_result, late_preview) = {
         let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
-        let mut capture = guard.0.take().ok_or("No active recording to stop")?;
-        capture.stop_streams()?
+        let mut capture = guard.capture.take().ok_or("No active recording to stop")?;
+        (capture.stop_streams()?, guard.preview.take())
     };
+    // Started between the two locks: rare, and the join is one pass at most.
+    if let Some(preview) = late_preview {
+        preview.stop_and_join();
+    }
 
     let output_path = tauri::async_runtime::spawn_blocking(move || finalize_recording(stop_result))
         .await
@@ -515,6 +527,128 @@ fn get_auto_titles(state: State<'_, AppState>) -> Result<bool, String> {
 fn set_auto_titles(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.set_auto_titles(enabled)
+}
+
+#[tauri::command]
+fn get_live_preview(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.live_preview_enabled()
+}
+
+#[tauri::command]
+fn set_live_preview(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.set_live_preview(enabled)
+}
+
+#[tauri::command]
+fn start_live_preview(
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    language: String,
+) -> Result<(), String> {
+    let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
+    let capture = guard.capture.as_ref().ok_or("No active recording")?;
+    if guard.preview.is_some() {
+        return Ok(());
+    }
+    if !model::model_exists(&state.data_dir) {
+        return Err("Whisper model not downloaded".to_string());
+    }
+    let (sample_rate, channels) = capture.format();
+    let system = capture
+        .system_audio_path()
+        .map(|path| SystemTail::new(path, channels));
+    log::info!(
+        "live preview started sources={}",
+        if system.is_some() {
+            "mic+system"
+        } else {
+            "mic-only"
+        }
+    );
+    let config = PipelineConfig {
+        tap: capture.preview_tap(),
+        system,
+        sample_rate,
+        channels,
+    };
+    let prompt = glossary_prompt(&state.store);
+    let pass_app = app_handle.clone();
+    let run_pass = Box::new(move |samples: &[f32]| {
+        preview_pass(&pass_app, samples, &language, prompt.as_deref())
+    });
+    let emit = Box::new(move |event: PreviewEvent| emit_preview_event(&app_handle, event));
+    guard.preview = Some(LivePreview::start(config, run_pass, emit));
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_live_preview(state: State<'_, AppState>) -> Result<(), String> {
+    stop_preview(&state).await
+}
+
+/// Takes the preview out under the lock and joins it outside, so a pass in
+/// progress never blocks the capture lock.
+async fn stop_preview(state: &AppState) -> Result<(), String> {
+    let preview = {
+        let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
+        guard.preview.take()
+    };
+    if let Some(preview) = preview {
+        tauri::async_runtime::spawn_blocking(move || preview.stop_and_join())
+            .await
+            .map_err(|e| format!("Stopping the live preview failed: {}", e))?;
+        log::info!("live preview stopped");
+    }
+    Ok(())
+}
+
+fn emit_preview_event(app: &tauri::AppHandle, event: PreviewEvent) {
+    let _ = match event {
+        PreviewEvent::Segment(text) => app.emit("preview://segment", text),
+        PreviewEvent::Status(status) => {
+            app.emit("preview://status", serde_json::json!({ "state": status }))
+        }
+    };
+}
+
+/// One preview pass. Takes the shared transcriber only for this pass and
+/// skips instead of waiting or loading a second model.
+fn preview_pass(
+    app: &tauri::AppHandle,
+    samples: &[f32],
+    language: &str,
+    prompt: Option<&str>,
+) -> PassResult {
+    use std::panic::AssertUnwindSafe;
+
+    let state = app.state::<AppState>();
+    let (claim, cached) = match shared_transcriber::try_take_for_preview(
+        &state.transcriber,
+        &state.transcriber_holders,
+    ) {
+        Ok(Some(taken)) => taken,
+        Ok(None) => return PassResult::Busy,
+        Err(e) => return PassResult::Failed(e),
+    };
+    let transcriber = match cached {
+        Some(transcriber) => transcriber,
+        None => match load_downloaded_model(&state.data_dir) {
+            Ok(transcriber) => transcriber,
+            Err(e) => return PassResult::Failed(e),
+        },
+    };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        transcriber.transcribe_samples(samples, language, prompt)
+    }));
+    put_back_transcriber(&state, transcriber);
+    drop(claim);
+    match result {
+        Ok(Ok(text)) => PassResult::Text(text),
+        Ok(Err(e)) => PassResult::Failed(e),
+        Err(_panic) => PassResult::Failed("Transcription worker panicked".to_string()),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1184,7 +1318,10 @@ pub fn run() {
             }
 
             app.manage(AppState {
-                capture: Mutex::new(SendableCapture(None)),
+                capture: Mutex::new(SendableCapture {
+                    capture: None,
+                    preview: None,
+                }),
                 dictation: Mutex::new(None),
                 store: std::sync::Arc::new(Mutex::new(store)),
                 transcriber: Mutex::new(None),
@@ -1215,6 +1352,10 @@ pub fn run() {
             rename_transcription,
             get_auto_titles,
             set_auto_titles,
+            get_live_preview,
+            set_live_preview,
+            start_live_preview,
+            stop_live_preview,
             list_prompt_templates,
             create_prompt_template,
             update_prompt_template,

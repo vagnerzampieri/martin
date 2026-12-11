@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const HEADER_SCAN_BYTES: usize = 4096;
 const DATA_TAG: &[u8] = b"data";
@@ -67,8 +67,10 @@ impl SystemTail {
         file.read_exact(&mut bytes)?;
         self.offset = Some(offset + whole);
         Ok(bytes
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b))
             .collect())
     }
 }
@@ -89,6 +91,7 @@ fn find_data_start(file: &mut File) -> std::io::Result<Option<u64>> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
 
     fn header() -> Vec<u8> {
         let mut h = Vec::new();
