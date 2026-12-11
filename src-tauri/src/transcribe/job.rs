@@ -1,13 +1,21 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+
+use crate::audio::activity::SpeakerActivity;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum JobKind {
     Dictation,
-    PendingFile { wav_path: PathBuf, pending_id: i64 },
+    /// `activity` is how loud each track of the recording was, when both
+    /// were mixed; it labels the segments You or Others.
+    PendingFile {
+        wav_path: PathBuf,
+        pending_id: i64,
+        activity: Option<SpeakerActivity>,
+    },
 }
 
 #[derive(Clone)]
@@ -126,10 +134,15 @@ impl Accumulator {
 
 /// Only whole-file jobs have timestamps relative to the recording. A
 /// dictation finalize transcribes just the tail, so its times would lie.
-fn segments_to_store<'a>(kind: &JobKind, segments: &'a [Segment]) -> &'a [Segment] {
+/// A recording of both tracks also gets its speakers.
+fn segments_to_store(kind: &JobKind, segments: &[Segment]) -> Vec<Segment> {
     match kind {
-        JobKind::PendingFile { .. } => segments,
-        JobKind::Dictation => &[],
+        JobKind::PendingFile {
+            activity: Some(activity),
+            ..
+        } => crate::transcribe::speakers::label_segments(segments, activity),
+        JobKind::PendingFile { activity: None, .. } => segments.to_vec(),
+        JobKind::Dictation => Vec::new(),
     }
 }
 
@@ -417,7 +430,7 @@ fn save_completion(
         job.id,
         &completion.final_text,
         completion.duration_secs,
-        segments,
+        &segments,
     ) {
         if let Err(text_err) =
             store.update_text(job.id, &completion.final_text, completion.duration_secs)
@@ -434,6 +447,7 @@ fn save_completion(
     if let JobKind::PendingFile {
         wav_path,
         pending_id,
+        ..
     } = &job.kind
     {
         if let Err(e) = std::fs::remove_file(wav_path) {
@@ -508,6 +522,8 @@ pub fn finish_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::activity::SpeakerActivity;
+    use crate::transcribe::segment::Speaker;
 
     #[test]
     fn new_initializes_with_empty_text_and_unset_flag() {
@@ -530,12 +546,14 @@ mod tests {
         let kind = JobKind::PendingFile {
             wav_path: PathBuf::from("/tmp/foo.wav"),
             pending_id: 42,
+            activity: None,
         };
         let job = TranscriptionJob::new(10, kind);
         match &job.kind {
             JobKind::PendingFile {
                 wav_path,
                 pending_id,
+                ..
             } => {
                 assert_eq!(wav_path, &PathBuf::from("/tmp/foo.wav"));
                 assert_eq!(*pending_id, 42);
@@ -549,6 +567,7 @@ mod tests {
             start_ms: 0,
             end_ms: 900,
             text: text.into(),
+            speaker: None,
         }
     }
 
@@ -557,6 +576,7 @@ mod tests {
             start_ms,
             end_ms,
             text: text.into(),
+            speaker: None,
         }
     }
 
@@ -616,13 +636,24 @@ mod tests {
     }
 
     fn pending_file_job(store: &Store, id: i64) -> (TranscriptionJob, tempfile::TempPath, i64) {
+        pending_file_job_with(store, id, None)
+    }
+
+    fn pending_file_job_with(
+        store: &Store,
+        id: i64,
+        activity: Option<SpeakerActivity>,
+    ) -> (TranscriptionJob, tempfile::TempPath, i64) {
         let wav = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        let pending_id = store.save_pending(wav.to_str().unwrap(), 1.0).unwrap();
+        let pending_id = store
+            .save_pending(wav.to_str().unwrap(), 1.0, None)
+            .unwrap();
         let job = TranscriptionJob::new(
             id,
             JobKind::PendingFile {
                 wav_path: wav.to_path_buf(),
                 pending_id,
+                activity,
             },
         );
         (job, wav, pending_id)
@@ -648,6 +679,59 @@ mod tests {
         assert!(!wav.exists());
         assert!(store.get_pending(pending_id).is_err());
         assert_eq!(store.list_segments(id).unwrap(), vec![seg("Olá.")]);
+    }
+
+    fn two_speaker_completion() -> Completion {
+        Completion {
+            final_text: "Oi. Olá.".into(),
+            duration_secs: 1.0,
+            segments: vec![timed(0, 0, "Oi."), timed(100, 100, "Olá.")],
+        }
+    }
+
+    #[test]
+    fn pending_file_completion_stores_labelled_segments() {
+        use crate::audio::activity::FrameLevels;
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let activity = SpeakerActivity::new(vec![
+            FrameLevels {
+                mic: 400,
+                system: 0,
+            },
+            FrameLevels {
+                mic: 0,
+                system: 400,
+            },
+        ]);
+        let (job, _wav, _) = pending_file_job_with(&store, id, Some(activity));
+
+        save_completion(&store, &job, &two_speaker_completion()).unwrap();
+
+        let speakers: Vec<_> = store
+            .list_segments(id)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.speaker)
+            .collect();
+        assert_eq!(speakers, vec![Some(Speaker::You), Some(Speaker::Others)]);
+    }
+
+    #[test]
+    fn pending_file_without_activity_stores_no_labels() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let (job, _wav, _) = pending_file_job(&store, id);
+
+        save_completion(&store, &job, &two_speaker_completion()).unwrap();
+
+        assert!(store
+            .list_segments(id)
+            .unwrap()
+            .iter()
+            .all(|s| s.speaker.is_none()));
     }
 
     #[test]

@@ -1,13 +1,16 @@
 use std::path::Path;
 
+use super::activity::{ActivityMeter, SpeakerActivity};
+
 /// Mix two WAV files into the destination path.
 /// Both files are read as i16 samples, summed with clamping, and written as i16.
 /// If files have different lengths, the shorter one is zero-padded.
+/// Returns how loud each track was along the way, measured in the same pass.
 pub fn mix_wav_files(
     mic_path: &Path,
     system_path: &Path,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<SpeakerActivity, String> {
     let mut mic_reader =
         hound::WavReader::open(mic_path).map_err(|e| format!("Failed to open mic WAV: {}", e))?;
     let mut sys_reader = hound::WavReader::open(system_path)
@@ -36,6 +39,7 @@ pub fn mix_wav_files(
     let mut writer = hound::WavWriter::create(output_path, out_spec)
         .map_err(|e| format!("Failed to create output WAV: {}", e))?;
 
+    let mut meter = ActivityMeter::new(mic_spec.sample_rate, mic_spec.channels);
     for _ in 0..len {
         let mic = mic_iter
             .next()
@@ -47,6 +51,7 @@ pub fn mix_wav_files(
             .map(|r| r.map(|v| v as i32))
             .unwrap_or(Ok(0))
             .map_err(|e| format!("Failed to read system sample: {}", e))?;
+        meter.push(mic as i16, sys as i16);
         let mixed = (mic + sys).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         writer
             .write_sample(mixed)
@@ -57,7 +62,7 @@ pub fn mix_wav_files(
         .finalize()
         .map_err(|e| format!("Failed to finalize WAV: {}", e))?;
 
-    Ok(())
+    Ok(meter.finish())
 }
 
 #[cfg(test)]
@@ -81,6 +86,22 @@ mod tests {
     fn read_wav_samples(path: &Path) -> Vec<i16> {
         let mut reader = hound::WavReader::open(path).unwrap();
         reader.samples::<i16>().map(|s| s.unwrap()).collect()
+    }
+
+    #[test]
+    fn mix_reports_the_activity_of_each_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mic = dir.path().join("mic.wav");
+        let sys = dir.path().join("sys.wav");
+        let out = dir.path().join("out.wav");
+
+        write_wav(&mic, 1000, 1, &[8000; 300]);
+        write_wav(&sys, 1000, 1, &[0; 300]);
+
+        let activity = mix_wav_files(&mic, &sys, &out).unwrap();
+
+        assert_eq!(activity.frames().len(), 3);
+        assert!(activity.frames().iter().all(|f| f.mic > 0 && f.system == 0));
     }
 
     #[test]

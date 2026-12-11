@@ -53,6 +53,7 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 - **Export** — save a transcription as Markdown (with title, date and summary), plain text, or SRT subtitles from its timed segments
 - **Search** — find transcriptions by words in the title, text or summary, ignoring accents; open a result with the words highlighted
 - **AI summary** — summarize transcriptions using a local Ollama model (offline) or the Claude Code CLI, chosen in the AI settings, with copy support
+- **You / Others** — a recording of an online meeting or class (microphone + system audio) shows as a dialogue: what you said and what the others said, told apart by which source was active, with no extra transcription time; summaries and the chat get the dialogue too
 - **Chat with a transcription** — ask free-form questions about a transcription ("what was decided about X?", "list every deadline") and get answers from the same AI backend; the conversation is kept per transcription and can be cleared
 - **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
 - **Titles** — rename any transcription from its view; optionally, turn on "Generate titles automatically" in the AI settings and the chosen backend titles each finished transcription from its first 3000 characters (off by default, since with Claude that text leaves your computer)
@@ -235,6 +236,7 @@ src-tauri/src/
 │   ├── capture.rs      # Mic (cpal) + system audio (pw-record)
 │   ├── import.rs       # Decode external audio files (Symphonia) → mono WAV
 │   ├── mix.rs          # WAV mixing (mic + system → single file)
+│   ├── activity.rs     # Each track's level per 100 ms, measured while mixing
 │   ├── preview_tap.rs  # Copy of mic samples for the live preview, only while it is on
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
@@ -259,7 +261,8 @@ src-tauri/src/
 ├── vad.rs              # Pure RMS-based silence detection helpers
 └── transcribe/
     ├── whisper.rs      # Whisper transcription + WAV loading + resampling
-    ├── segment.rs      # Timestamped transcript segment
+    ├── segment.rs      # Timestamped transcript segment, with its speaker
+    ├── speakers.rs     # Labels segments You/Others from track activity; the dialogue for prompts
     ├── glossary.rs     # Glossary terms → Whisper initial prompt
     └── job.rs          # Finalize worker + cancel/progress orchestration
 

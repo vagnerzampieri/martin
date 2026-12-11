@@ -100,15 +100,16 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<PendingRecording, 
         preview.stop_and_join();
     }
 
-    let output_path = tauri::async_runtime::spawn_blocking(move || finalize_recording(stop_result))
+    let finalized = tauri::async_runtime::spawn_blocking(move || finalize_recording(stop_result))
         .await
         .map_err(|e| format!("Recording finalization failed: {}", e))??;
+    let output_path = finalized.path;
 
     let duration_secs = transcribe::whisper::wav_duration_secs(&output_path)?;
     let file_path = output_path.to_string_lossy().to_string();
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let id = store.save_pending(&file_path, duration_secs)?;
+    let id = store.save_pending(&file_path, duration_secs, finalized.activity.as_ref())?;
     log::info!(
         "stop_recording pending_id={} duration={:.1}s",
         id,
@@ -152,7 +153,7 @@ async fn import_audio_file(
 
     let file_path = imported.wav_path.to_string_lossy().to_string();
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let id = store.save_pending(&file_path, imported.duration_secs)?;
+    let id = store.save_pending(&file_path, imported.duration_secs, None)?;
     log::info!(
         "import_audio_file: saved pending id={} duration={:.1}s file={}",
         id,
@@ -222,9 +223,12 @@ async fn transcribe_pending_recording(
         }
     }
 
-    let pending = {
+    let (pending, activity) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.get_pending(pending_id)?
+        (
+            store.get_pending(pending_id)?,
+            store.pending_speaker_activity(pending_id)?,
+        )
     };
 
     let wav_path = std::path::PathBuf::from(&pending.file_path);
@@ -262,6 +266,7 @@ async fn transcribe_pending_recording(
         JobKind::PendingFile {
             wav_path: wav_path.clone(),
             pending_id,
+            activity,
         },
     );
 
@@ -490,7 +495,7 @@ async fn summarize_transcription(
 ) -> Result<String, String> {
     let (text, template) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        (store.get(id)?.text, store.summary_template(template_id)?)
+        (store.prompt_text(id)?, store.summary_template(template_id)?)
     };
     let choice = load_ai_choice(&state)?;
     let prompt = summary_prompt(template.as_ref(), &text);
@@ -560,7 +565,7 @@ async fn ask_about_transcription(
     let (text, history) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         (
-            store.get(transcription_id)?.text,
+            store.prompt_text(transcription_id)?,
             store.list_chat(transcription_id)?,
         )
     };
