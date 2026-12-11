@@ -272,6 +272,8 @@ pub fn run_finalize_dictation(
     let abort_flag = cancel_flag.clone();
     let on_abort = move || abort_flag.load(std::sync::atomic::Ordering::Acquire);
 
+    let audio_secs = samples.len() as f64 / 16000.0;
+    let started = std::time::Instant::now();
     let result = transcriber.transcribe_with_callbacks(
         &samples,
         &language,
@@ -280,6 +282,7 @@ pub fn run_finalize_dictation(
         on_segment,
         on_abort,
     );
+    log_whisper_timing(id, audio_secs, started.elapsed(), &result, &cancel_flag);
 
     // Trust whisper's return value: an aborted inference returns Err. Do
     // NOT post-hoc check the cancel flag against an Ok result — that would
@@ -325,6 +328,31 @@ pub fn run_finalize_dictation(
 
 /// Moves the run's result out of the shared accumulator. If a callback
 /// panicked and poisoned it, falls back to the text committed before the run.
+/// One line per Whisper run, whatever its outcome, so slow runs show up
+/// even when they were cancelled or failed.
+fn log_whisper_timing<T, E>(
+    id: i64,
+    audio_secs: f64,
+    took: std::time::Duration,
+    result: &Result<T, E>,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
+        Err(_) => "error",
+    };
+    let factor = crate::timing::real_time_factor(audio_secs, took);
+    log::info!(
+        "whisper id={} audio={:.1}s took={:.1}s rtf={} outcome={}",
+        id,
+        audio_secs,
+        took.as_secs_f64(),
+        crate::timing::format_factor(factor),
+        outcome
+    );
+}
+
 fn take_accumulator(accumulated: &Mutex<Accumulator>, committed_prefix: String) -> Accumulator {
     match accumulated.lock() {
         Ok(mut acc) => std::mem::take(&mut *acc),

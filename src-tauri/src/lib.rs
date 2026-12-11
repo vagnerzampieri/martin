@@ -7,6 +7,7 @@ mod llm;
 mod logging;
 mod model;
 mod postprocess;
+mod timing;
 mod transcribe;
 mod vad;
 
@@ -766,8 +767,10 @@ async fn stop_dictation(
     // already captures everything that mattered. Skip the finalize whisper pass.
     // This avoids a duplicate whisper run when the live loop kept up.
     if tail_seconds < 1.0 {
-        eprintln!(
-            "[martin] stop_dictation fast path: tail < 1s ({} chars in last_full), skipping finalize",
+        log::info!(
+            "dictation id={} tail={:.1}s: skipped whisper (fast path, {} chars)",
+            id,
+            tail_seconds,
             last_full.trim().len()
         );
         let final_text = crate::postprocess::normalize(last_full.trim());
