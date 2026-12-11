@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod choice;
 pub mod claude_cli;
 pub mod ollama;
