@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Looks `claude` up on `PATH` the way a shell would, without spawning one.
 pub fn is_available() -> bool {
@@ -52,40 +53,45 @@ fn executable_extensions() -> Vec<OsString> {
     vec![OsString::new()]
 }
 
-/// `--` ends the options, so a prompt that starts with "-" (a Markdown list,
-/// say) is read as the prompt and not as an unknown option.
-fn prompt_args(prompt: &str) -> [&str; 3] {
-    ["-p", "--", prompt]
+pub fn complete(prompt: &str) -> Result<String, String> {
+    run(OsStr::new("claude"), prompt)
 }
 
-pub fn complete(prompt: &str) -> Result<String, String> {
-    let output = Command::new("claude")
-        .args(prompt_args(prompt))
-        .output()
+/// Runs `program -p` with the prompt on stdin: Linux refuses a single
+/// argument above 128 KiB, which a long transcript plus a chat history
+/// reaches. Stdin is written from its own thread so a CLI that starts
+/// answering before it has read everything cannot deadlock against us.
+fn run(program: &OsStr, prompt: &str) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .arg("-p")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to run claude CLI: {}", e))?;
+
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = prompt.to_owned();
+    // A CLI that exits without reading closes the pipe; its exit status
+    // and stderr explain why better than the write error would.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to run claude CLI: {}", e))?;
+    let _ = writer.join();
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("claude CLI failed: {}", stderr));
     }
 
-    let summary = String::from_utf8(output.stdout)
+    let answer = String::from_utf8(output.stdout)
         .map_err(|e| format!("Invalid UTF-8 from claude CLI: {}", e))?;
 
-    Ok(summary.trim().to_string())
-}
-
-#[cfg(test)]
-mod prompt_args_tests {
-    use super::*;
-
-    #[test]
-    fn prompt_goes_after_the_end_of_options_marker() {
-        assert_eq!(
-            prompt_args("- Liste os tópicos"),
-            ["-p", "--", "- Liste os tópicos"]
-        );
-    }
+    Ok(answer.trim().to_string())
 }
 
 #[cfg(all(test, unix))]
@@ -147,6 +153,32 @@ mod path_lookup_tests {
             find_in_path("claude", dir.path().as_os_str(), &extensions),
             Some(exe)
         );
+    }
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-claude");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_prompt_larger_than_an_argument_reaches_the_cli_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "cat");
+        let prompt = "- ".to_string() + &"a".repeat(200_000);
+        assert_eq!(
+            run(fake.as_os_str(), &prompt),
+            Ok(prompt.trim().to_string())
+        );
+    }
+
+    #[test]
+    fn a_failing_cli_reports_its_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "echo boom >&2; exit 1");
+        let error = run(fake.as_os_str(), "oi").unwrap_err();
+        assert!(error.contains("boom"), "{error}");
     }
 
     #[test]
