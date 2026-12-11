@@ -619,7 +619,9 @@ mod tests {
 
     fn pending_file_job(store: &Store, id: i64) -> (TranscriptionJob, tempfile::TempPath, i64) {
         let wav = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        let pending_id = store.save_pending(wav.to_str().unwrap(), 1.0).unwrap();
+        let pending_id = store
+            .save_pending(wav.to_str().unwrap(), 1.0, None)
+            .unwrap();
         let job = TranscriptionJob::new(
             id,
             JobKind::PendingFile {

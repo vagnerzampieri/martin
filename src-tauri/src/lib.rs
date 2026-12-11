@@ -104,13 +104,12 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<PendingRecording, 
         .await
         .map_err(|e| format!("Recording finalization failed: {}", e))??;
     let output_path = finalized.path;
-    let _activity = finalized.activity;
 
     let duration_secs = transcribe::whisper::wav_duration_secs(&output_path)?;
     let file_path = output_path.to_string_lossy().to_string();
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let id = store.save_pending(&file_path, duration_secs)?;
+    let id = store.save_pending(&file_path, duration_secs, finalized.activity.as_ref())?;
     log::info!(
         "stop_recording pending_id={} duration={:.1}s",
         id,
@@ -154,7 +153,7 @@ async fn import_audio_file(
 
     let file_path = imported.wav_path.to_string_lossy().to_string();
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let id = store.save_pending(&file_path, imported.duration_secs)?;
+    let id = store.save_pending(&file_path, imported.duration_secs, None)?;
     log::info!(
         "import_audio_file: saved pending id={} duration={:.1}s file={}",
         id,

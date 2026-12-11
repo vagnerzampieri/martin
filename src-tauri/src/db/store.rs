@@ -2,6 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
+use crate::audio::activity::SpeakerActivity;
 use crate::transcribe::segment::{Segment, Speaker};
 
 mod chat;
@@ -116,6 +117,17 @@ impl Store {
             Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
                 if msg.contains("duplicate column name") => {}
             Err(e) => return Err(format!("Failed to add audio_path column: {}", e)),
+        }
+
+        let activity_migration = conn.execute(
+            "ALTER TABLE pending_recordings ADD COLUMN speaker_activity BLOB",
+            [],
+        );
+        match activity_migration {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                if msg.contains("duplicate column name") => {}
+            Err(e) => return Err(format!("Failed to add speaker_activity column: {}", e)),
         }
 
         conn.execute_batch(
@@ -374,15 +386,45 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_pending(&self, file_path: &str, duration_secs: f64) -> Result<i64, String> {
+    /// `activity` is how loud each track was, kept until the recording is
+    /// transcribed so its segments can be labelled You or Others.
+    pub fn save_pending(
+        &self,
+        file_path: &str,
+        duration_secs: f64,
+        activity: Option<&SpeakerActivity>,
+    ) -> Result<i64, String> {
         self.conn
             .execute(
-                "INSERT INTO pending_recordings (file_path, duration_secs) VALUES (?1, ?2)",
-                params![file_path, duration_secs],
+                "INSERT INTO pending_recordings (file_path, duration_secs, speaker_activity) VALUES (?1, ?2, ?3)",
+                params![file_path, duration_secs, activity.map(SpeakerActivity::to_blob)],
             )
             .map_err(|e| format!("Failed to save pending recording: {}", e))?;
 
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// A stored activity that no longer decodes only costs the labels, so it
+    /// reads as none instead of failing the transcription.
+    pub fn pending_speaker_activity(&self, id: i64) -> Result<Option<SpeakerActivity>, String> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT speaker_activity FROM pending_recordings WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to read speaker activity: {}", e))?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        match SpeakerActivity::from_blob(&blob) {
+            Ok(activity) => Ok(Some(activity)),
+            Err(e) => {
+                log::warn!("pending_speaker_activity id={}: {}", id, e);
+                Ok(None)
+            }
+        }
     }
 
     pub fn get_pending(&self, id: i64) -> Result<PendingRecording, String> {
@@ -833,7 +875,7 @@ mod tests {
         let (store, _temp_file) = create_temp_store();
 
         let id = store
-            .save_pending("/tmp/recording_123.wav", 120.5)
+            .save_pending("/tmp/recording_123.wav", 120.5, None)
             .expect("Failed to save pending");
 
         assert!(id > 0);
@@ -844,7 +886,7 @@ mod tests {
         let (store, _temp_file) = create_temp_store();
 
         let id = store
-            .save_pending("/tmp/rec.wav", 60.0)
+            .save_pending("/tmp/rec.wav", 60.0, None)
             .expect("Failed to save");
 
         let pending = store.get_pending(id).expect("Failed to get");
@@ -889,7 +931,7 @@ mod tests {
         let (store, _temp_file) = create_temp_store();
 
         let id = store
-            .save_pending("/tmp/rec.wav", 30.0)
+            .save_pending("/tmp/rec.wav", 30.0, None)
             .expect("Failed to save");
 
         store.delete_pending(id).expect("Failed to delete");
@@ -1270,6 +1312,61 @@ mod tests {
         assert_eq!(t.status, "complete");
         assert_eq!(t.duration_secs, 3.0);
         assert_eq!(store.list_segments(id).unwrap(), segments.to_vec());
+    }
+
+    fn some_activity() -> crate::audio::activity::SpeakerActivity {
+        use crate::audio::activity::{FrameLevels, SpeakerActivity};
+        SpeakerActivity::new(vec![
+            FrameLevels { mic: 80, system: 0 },
+            FrameLevels { mic: 0, system: 90 },
+        ])
+    }
+
+    #[test]
+    fn pending_keeps_its_speaker_activity() {
+        let (store, _temp_file) = create_temp_store();
+        let activity = some_activity();
+        let id = store
+            .save_pending("/tmp/rec.wav", 1.0, Some(&activity))
+            .unwrap();
+        assert_eq!(store.pending_speaker_activity(id).unwrap(), Some(activity));
+    }
+
+    #[test]
+    fn pending_without_activity_reads_none() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.save_pending("/tmp/rec.wav", 1.0, None).unwrap();
+        assert_eq!(store.pending_speaker_activity(id).unwrap(), None);
+    }
+
+    #[test]
+    fn undecodable_activity_reads_none() {
+        let (store, _temp_file) = create_temp_store();
+        let id = store.save_pending("/tmp/rec.wav", 1.0, None).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE pending_recordings SET speaker_activity = ?1 WHERE id = ?2",
+                params![vec![1u8, 2, 3], id],
+            )
+            .unwrap();
+        assert_eq!(store.pending_speaker_activity(id).unwrap(), None);
+    }
+
+    #[test]
+    fn speaker_activity_migration_is_idempotent() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let id = {
+            let store = Store::new(temp_file.path()).unwrap();
+            store
+                .save_pending("/tmp/rec.wav", 1.0, Some(&some_activity()))
+                .unwrap()
+        };
+        let store = Store::new(temp_file.path()).unwrap();
+        assert_eq!(
+            store.pending_speaker_activity(id).unwrap(),
+            Some(some_activity())
+        );
     }
 
     #[test]
