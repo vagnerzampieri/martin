@@ -7,7 +7,9 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 /// The plugin's default is one 40 KB file, deleted when full: a long meeting
 /// would push its own start out. Five files of 1 MB keep hours of history.
 pub const MAX_LOG_FILE_BYTES: u128 = 1_000_000;
-pub const KEPT_LOG_FILES: usize = 5;
+/// `KeepSome(n)` keeps n rotated files besides the one being written, so 4
+/// here means 5 files on disk.
+pub const ARCHIVED_LOG_FILES: usize = 4;
 
 const LOG_FILE_NAME: &str = "martin";
 const LEVEL_ENV: &str = "MARTIN_LOG";
@@ -34,7 +36,7 @@ pub fn plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             }),
         ])
         .level(level)
-        .rotation_strategy(RotationStrategy::KeepSome(KEPT_LOG_FILES))
+        .rotation_strategy(RotationStrategy::KeepSome(ARCHIVED_LOG_FILES))
         .max_file_size(MAX_LOG_FILE_BYTES)
         .timezone_strategy(TimezoneStrategy::UseLocal);
     NOISY_CRATES
