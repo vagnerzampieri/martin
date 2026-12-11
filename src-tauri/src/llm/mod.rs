@@ -27,6 +27,13 @@ impl LlmBackend {
             LlmBackend::Ollama { model } => ollama::complete(ollama::DEFAULT_BASE, model, prompt),
         }
     }
+
+    pub fn converse(&self, prompt: &chat::ChatPrompt) -> Result<String, String> {
+        match self {
+            LlmBackend::ClaudeCli => claude_cli::complete(&prompt.text),
+            LlmBackend::Ollama { model } => ollama::converse(ollama::DEFAULT_BASE, model, prompt),
+        }
+    }
 }
 
 #[cfg(test)]
