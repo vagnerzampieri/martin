@@ -3,6 +3,7 @@ mod auto_title;
 mod db;
 mod dictation;
 mod global_dictation;
+mod live_preview;
 mod llm;
 mod logging;
 mod model;
