@@ -223,9 +223,12 @@ async fn transcribe_pending_recording(
         }
     }
 
-    let pending = {
+    let (pending, activity) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.get_pending(pending_id)?
+        (
+            store.get_pending(pending_id)?,
+            store.pending_speaker_activity(pending_id)?,
+        )
     };
 
     let wav_path = std::path::PathBuf::from(&pending.file_path);
@@ -263,6 +266,7 @@ async fn transcribe_pending_recording(
         JobKind::PendingFile {
             wav_path: wav_path.clone(),
             pending_id,
+            activity,
         },
     );
 
