@@ -187,8 +187,8 @@ pub fn run_finalize_dictation(
     let committed_prefix = job.committed_text.clone();
 
     if samples.len() < MIN_FINALIZE_SAMPLES {
-        eprintln!(
-            "[finalize id={}] samples below threshold ({} < {}); using prefix-only path",
+        log::debug!(
+            "finalize id={} samples below threshold ({} < {}); using prefix-only path",
             id,
             samples.len(),
             MIN_FINALIZE_SAMPLES
@@ -204,8 +204,8 @@ pub fn run_finalize_dictation(
         };
     }
 
-    eprintln!(
-        "[finalize id={}] starting whisper on {} samples (~{:.1}s) prefix_chars={}",
+    log::debug!(
+        "finalize id={} starting whisper on {} samples (~{:.1}s) prefix_chars={}",
         id,
         samples.len(),
         samples.len() as f64 / 16000.0,
@@ -239,7 +239,7 @@ pub fn run_finalize_dictation(
                 None => return,
             },
             Err(_) => {
-                eprintln!("[finalize id={}] accumulator poisoned; segment skipped", id);
+                log::warn!("finalize id={} accumulator poisoned; segment skipped", id);
                 return;
             }
         };
@@ -292,15 +292,15 @@ pub fn run_finalize_dictation(
         Ok(_) => {
             let completion =
                 take_accumulator(&accumulated, committed_prefix).into_completion(duration_secs);
-            eprintln!(
-                "[finalize id={}] complete: {} chars",
+            log::info!(
+                "finalize id={} complete: {} chars",
                 id,
                 completion.final_text.len()
             );
             FinalizeOutcome::Complete(completion)
         }
         Err(_) if cancel_flag.load(std::sync::atomic::Ordering::Acquire) => {
-            eprintln!("[finalize id={}] cancelled", id);
+            log::info!("finalize id={} cancelled", id);
             FinalizeOutcome::Cancelled
         }
         Err(e) => {
@@ -311,11 +311,11 @@ pub fn run_finalize_dictation(
             // tail is strictly better than discarding the whole dictation.
             let fallback = take_accumulator(&accumulated, committed_prefix);
             if !fallback.has_text() {
-                eprintln!("[finalize id={}] error: {} (no fallback text)", id, e);
+                log::error!("finalize id={} error: {} (no fallback text)", id, e);
                 FinalizeOutcome::Error(e)
             } else {
-                eprintln!(
-                    "[finalize id={}] error: {} — completing with fallback text ({} chars)",
+                log::warn!(
+                    "finalize id={} error: {} — completing with fallback text ({} chars)",
                     id,
                     e,
                     fallback.text.trim().len()
@@ -357,7 +357,7 @@ fn take_accumulator(accumulated: &Mutex<Accumulator>, committed_prefix: String) 
     match accumulated.lock() {
         Ok(mut acc) => std::mem::take(&mut *acc),
         Err(_) => {
-            eprintln!("[finalize] accumulator poisoned; keeping the committed prefix only");
+            log::warn!("finalize: accumulator poisoned; keeping the committed prefix only");
             Accumulator::new(committed_prefix)
         }
     }
@@ -422,9 +422,10 @@ fn save_completion(
         if let Err(text_err) =
             store.update_text(job.id, &completion.final_text, completion.duration_secs)
         {
-            eprintln!(
-                "[finish_job id={}] could not keep the final text either: {}",
-                job.id, text_err
+            log::error!(
+                "finish_job id={} could not keep the final text either: {}",
+                job.id,
+                text_err
             );
         }
         return Err(e);
@@ -436,13 +437,10 @@ fn save_completion(
     } = &job.kind
     {
         if let Err(e) = std::fs::remove_file(wav_path) {
-            eprintln!("[finish_job] failed to remove WAV {:?}: {}", wav_path, e);
+            log::warn!("finish_job: failed to remove WAV {:?}: {}", wav_path, e);
         }
         if let Err(e) = store.delete_pending(*pending_id) {
-            eprintln!(
-                "[finish_job] failed to delete pending {}: {}",
-                pending_id, e
-            );
+            log::warn!("finish_job: failed to delete pending {}: {}", pending_id, e);
         }
     }
     Ok(())
@@ -480,7 +478,7 @@ pub fn finish_job(
                     true
                 }
                 Err(e) => {
-                    eprintln!("[finish_job id={}] failed to save transcription: {}", id, e);
+                    log::error!("finish_job id={} failed to save transcription: {}", id, e);
                     let _ = app_handle.emit("transcription://error", ErrorPayload { id, error: e });
                     false
                 }

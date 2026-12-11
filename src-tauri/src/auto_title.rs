@@ -39,12 +39,12 @@ pub fn retitle(
     let answer = match complete(&choice, &title_prompt(&text)) {
         Ok(answer) => answer,
         Err(e) => {
-            eprintln!("[martin] auto_title id={}: {}", id, e);
+            log::warn!("auto_title id={}: {}", id, e);
             return Ok(None);
         }
     };
     let Some(new_title) = clean_title(&answer) else {
-        eprintln!("[martin] auto_title id={}: blank answer", id);
+        log::warn!("auto_title id={}: blank answer", id);
         return Ok(None);
     };
     let store = store.lock().map_err(|e| e.to_string())?;
@@ -73,7 +73,7 @@ pub fn spawn_auto_title(app: AppHandle, id: i64) {
                 let _ = app.emit("transcription://title", TitlePayload { id, title });
             }
             Ok(None) => {}
-            Err(e) => eprintln!("[martin] auto_title id={}: {}", id, e),
+            Err(e) => log::warn!("auto_title id={}: {}", id, e),
         }
     });
 }

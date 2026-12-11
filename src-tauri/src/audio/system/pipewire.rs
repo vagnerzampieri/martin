@@ -37,10 +37,10 @@ impl SystemAudio {
     pub fn wait(mut self) {
         match self.0.wait() {
             Ok(status) if !status.success() => {
-                eprintln!("Warning: pw-record exited with status: {}", status);
+                log::warn!("pw-record exited with status: {}", status);
             }
             Err(e) => {
-                eprintln!("Warning: failed to wait for pw-record: {}", e);
+                log::warn!("failed to wait for pw-record: {}", e);
             }
             _ => {}
         }

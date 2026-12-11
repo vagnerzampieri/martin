@@ -72,7 +72,7 @@ fn start_recording(state: State<'_, AppState>) -> Result<(), String> {
     capture.start()?;
     guard.0 = Some(capture);
 
-    eprintln!("[martin] start_recording path={}", audio_path.display());
+    log::info!("start_recording path={}", audio_path.display());
     Ok(())
 }
 
@@ -93,9 +93,10 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<PendingRecording, 
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let id = store.save_pending(&file_path, duration_secs)?;
-    eprintln!(
-        "[martin] stop_recording pending_id={} duration={:.1}s",
-        id, duration_secs
+    log::info!(
+        "stop_recording pending_id={} duration={:.1}s",
+        id,
+        duration_secs
     );
     store.get_pending(id)
 }
@@ -107,11 +108,11 @@ async fn import_audio_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<PendingRecording, String> {
-    eprintln!("[martin] import_audio_file: path={}", path);
+    log::info!("import_audio_file: path={}", path);
     let source = PathBuf::from(&path);
 
     if !source.exists() {
-        eprintln!("[martin] import_audio_file: file not found: {}", path);
+        log::error!("import_audio_file: file not found: {}", path);
         return Err("File not found".to_string());
     }
 
@@ -121,10 +122,7 @@ async fn import_audio_file(
         .map(|e| e.to_lowercase())
         .unwrap_or_default();
     if !SUPPORTED_IMPORT_EXTENSIONS.contains(&ext.as_str()) {
-        eprintln!(
-            "[martin] import_audio_file: unsupported extension '.{}'",
-            ext
-        );
+        log::error!("import_audio_file: unsupported extension '.{}'", ext);
         return Err(format!("Unsupported file type: .{}", ext));
     }
 
@@ -134,14 +132,16 @@ async fn import_audio_file(
     })
     .await
     .map_err(|e| format!("Import task failed: {}", e))?
-    .inspect_err(|e| eprintln!("[martin] import_audio_file: decode failed: {}", e))?;
+    .inspect_err(|e| log::error!("import_audio_file: decode failed: {}", e))?;
 
     let file_path = imported.wav_path.to_string_lossy().to_string();
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let id = store.save_pending(&file_path, imported.duration_secs)?;
-    eprintln!(
-        "[martin] import_audio_file: saved pending id={} duration={:.1}s file={}",
-        id, imported.duration_secs, file_path
+    log::info!(
+        "import_audio_file: saved pending id={} duration={:.1}s file={}",
+        id,
+        imported.duration_secs,
+        file_path
     );
     store.get_pending(id)
 }
@@ -163,14 +163,14 @@ fn glossary_prompt(store: &std::sync::Arc<Mutex<Store>>) -> Option<String> {
     let guard = match store.lock() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("[martin] glossary: store lock failed: {}", e);
+            log::warn!("glossary: store lock failed: {}", e);
             return None;
         }
     };
     match guard.list_glossary_terms() {
         Ok(terms) => transcribe::glossary::build_initial_prompt(&terms),
         Err(e) => {
-            eprintln!("[martin] glossary: read failed: {}", e);
+            log::warn!("glossary: read failed: {}", e);
             None
         }
     }
@@ -218,9 +218,10 @@ async fn transcribe_pending_recording(
         return Err("Recording file not found. It may have been deleted.".to_string());
     }
 
-    eprintln!(
-        "[martin] transcribe_pending_recording pending_id={} duration={:.1}s",
-        pending_id, pending.duration_secs
+    log::info!(
+        "transcribe_pending_recording pending_id={} duration={:.1}s",
+        pending_id,
+        pending.duration_secs
     );
 
     check_cpu_support()?;
@@ -473,7 +474,7 @@ async fn summarize_transcription(
     // not turn this into an error the view would show instead of the summary.
     if let Some(template) = template {
         if let Err(e) = store.remember_summary_template(template.id) {
-            eprintln!("[martin] summarize_transcription: remember template: {}", e);
+            log::warn!("summarize_transcription: remember template: {}", e);
         }
     }
 
@@ -571,7 +572,7 @@ fn delete_pending_recording(state: State<'_, AppState>, id: i64) -> Result<(), S
 
     // Delete file first, then DB row — avoids orphaned files if DB delete succeeds but file delete fails
     if let Err(e) = std::fs::remove_file(&file_path) {
-        eprintln!("Warning: failed to delete recording file: {}", e);
+        log::warn!("failed to delete recording file: {}", e);
     }
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -633,9 +634,11 @@ async fn start_dictation(
     let committed_out = session.committed();
     let last_full_text_out = session.last_full_text();
 
-    eprintln!(
-        "[martin] start_dictation source_rate={}Hz channels={} language={}",
-        source_rate, channels, language
+    log::info!(
+        "start_dictation source_rate={}Hz channels={} language={}",
+        source_rate,
+        channels,
+        language
     );
     let final_audio_out = session.final_audio();
 
@@ -763,9 +766,13 @@ async fn stop_dictation(
         0.0
     };
 
-    eprintln!(
-        "[martin] stop_dictation raw={} last_transcribed={} tail={} (~{:.1}s) pending_para={}",
-        total_raw, last_transcribed_raw_len, tail_raw_len, tail_seconds, pending_paragraph_break
+    log::debug!(
+        "stop_dictation raw={} last_transcribed={} tail={} (~{:.1}s) pending_para={}",
+        total_raw,
+        last_transcribed_raw_len,
+        tail_raw_len,
+        tail_seconds,
+        pending_paragraph_break
     );
 
     // last_full_text: best-effort transcription up to the last successful
@@ -827,8 +834,8 @@ async fn stop_dictation(
     // paragraph (paragraph rollover happened) or continues the current one.
     let tail_raw: Vec<f32> = raw_samples[tail_start..].to_vec();
     let tail_samples = dictation::convert_to_mono_16k(&tail_raw, channels, source_rate);
-    eprintln!(
-        "[martin] stop_dictation slow path: tail mono16k={} samples (~{:.1}s)",
+    log::debug!(
+        "stop_dictation slow path: tail mono16k={} samples (~{:.1}s)",
         tail_samples.len(),
         tail_samples.len() as f64 / 16000.0
     );
@@ -1060,7 +1067,7 @@ fn preload_transcriber(app: &tauri::AppHandle) {
         let loaded = match cached {
             Some(transcriber) => Some(transcriber),
             None => load_downloaded_model(&state.data_dir)
-                .inspect_err(|e| eprintln!("[martin] global dictation: preload failed: {e}"))
+                .inspect_err(|e| log::warn!("global dictation: preload failed: {e}"))
                 .ok(),
         };
         if let Some(transcriber) = loaded {
@@ -1104,7 +1111,7 @@ async fn restore_global_dictation(app: tauri::AppHandle) {
         match enable_global_dictation(app.clone(), language, Trigger::Startup).await {
             Ok(status) if status.enabled => {
                 if let Some(warning) = status.error {
-                    eprintln!("[martin] global dictation restore: {warning}");
+                    log::warn!("global dictation restore: {warning}");
                     controller::notify(&app, &warning);
                 }
                 return;
@@ -1112,7 +1119,7 @@ async fn restore_global_dictation(app: tauri::AppHandle) {
             Ok(status) => last_error = status.error,
             Err(e) => last_error = Some(e),
         }
-        eprintln!("[martin] global dictation restore attempt failed: {last_error:?}");
+        log::warn!("global dictation restore attempt failed: {last_error:?}");
     }
     if let Some(reason) = last_error {
         controller::notify(&app, &reason);
@@ -1168,7 +1175,7 @@ pub fn run() {
                 .delete_empty_partials()
                 .expect("Failed to sweep empty partials on startup");
             if swept > 0 {
-                eprintln!("[startup] swept {} empty partial transcription(s)", swept);
+                log::info!("startup: swept {} empty partial transcription(s)", swept);
             }
 
             app.manage(AppState {
