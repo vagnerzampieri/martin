@@ -57,8 +57,8 @@ pub fn download_model(data_dir: &Path, app_handle: &tauri::AppHandle) -> Result<
 
         downloaded += n as u64;
 
-        if total > 0 {
-            let percent = ((downloaded * 100) / total) as u8;
+        if let Some(percent) = (downloaded * 100).checked_div(total) {
+            let percent = percent as u8;
             if percent != last_percent {
                 last_percent = percent;
                 let _ = app_handle.emit(
