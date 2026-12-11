@@ -33,7 +33,7 @@ whisper-rs = "0.14"
 rusqlite = { version = "0.31", features = ["bundled"] }
 arboard = { version = "3", default-features = false }
 enigo = "0.6"
-reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "charset", "http2"] }
 tauri-plugin-log = "2.10"
 log = "0.4"
 
