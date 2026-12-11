@@ -122,14 +122,23 @@ fn next_event(
 }
 
 fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) {
-    let held_ms = (deps.now_ms)().saturating_sub(pressed_at);
+    let released_at = (deps.now_ms)();
+    let held_ms = released_at.saturating_sub(pressed_at);
     let transcribed = stop_and_transcribe(deps, held_ms);
+    let transcribe_ms = (deps.now_ms)().saturating_sub(released_at);
     // Drained before delivering: events queued during transcription are
     // stale, but a press after the text appears (while the clipboard
     // restore waits) is the next dictation and must not be lost.
     while rx.try_recv().is_ok() {}
     match transcribed {
-        Some(Ok(dictated)) => deliver_text(deps, &dictated),
+        Some(Ok(dictated)) => {
+            let timing = CycleTiming {
+                held_ms,
+                transcribe_ms,
+                released_at,
+            };
+            deliver_text(deps, &dictated, timing)
+        }
         Some(Err(message)) => emit_state(deps, "error", Some(message)),
         None => {}
     }
@@ -167,9 +176,28 @@ fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedT
 const WAITED_REASON: &str =
     "waited for the transcriber, not pasting into a window that may have changed";
 
-fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
+/// When one push-to-talk happened, for its timing line.
+struct CycleTiming {
+    held_ms: u64,
+    transcribe_ms: u64,
+    released_at: u64,
+}
+
+fn log_cycle(deps: &Deps, timing: &CycleTiming, chars: usize, outcome: &str) {
+    log::info!(
+        "global dictation held={}ms transcribe={}ms total={}ms chars={} outcome={}",
+        timing.held_ms,
+        timing.transcribe_ms,
+        (deps.now_ms)().saturating_sub(timing.released_at),
+        chars,
+        outcome
+    );
+}
+
+fn deliver_text(deps: &mut Deps, dictated: &DictatedText, timing: CycleTiming) {
     let text = dictated.text.trim();
     if text.is_empty() {
+        log_cycle(deps, &timing, 0, "empty");
         return;
     }
     let key = if dictated.waited {
@@ -177,7 +205,14 @@ fn deliver_text(deps: &mut Deps, dictated: &DictatedText) {
     } else {
         deps.paste_key.as_deref().map(|k| k as &dyn PasteKey)
     };
-    match deliver(text, &mut *deps.clipboard, key, &*deps.wait) {
+    let delivered = deliver(text, &mut *deps.clipboard, key, &*deps.wait);
+    let outcome = match &delivered {
+        Ok(Delivery::Pasted) => "pasted",
+        Ok(Delivery::CopiedOnly { .. }) => "copied",
+        Err(_) => "failed",
+    };
+    log_cycle(deps, &timing, text.chars().count(), outcome);
+    match delivered {
         Ok(Delivery::Pasted) => {}
         Ok(Delivery::CopiedOnly { .. }) if dictated.waited => (deps.notify)(WAITED_REASON),
         Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),

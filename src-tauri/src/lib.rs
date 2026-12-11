@@ -402,10 +402,35 @@ fn load_ai_choice(state: &State<'_, AppState>) -> Result<choice::Choice, String>
 /// Picks the backend the same way `ai_status` reports it, then sends the prompt.
 fn complete_with_choice(choice: &choice::Choice, prompt: &str) -> Result<String, String> {
     match choice::resolve(choice, &choice::detect()) {
-        Resolution::Ready(backend) => backend.complete(prompt),
+        Resolution::Ready(backend) => timed_complete(&backend, prompt),
         Resolution::NeedsChoice => Err("needs_choice".to_string()),
         Resolution::Unavailable(reason) => Err(reason.code().to_string()),
     }
+}
+
+/// Logs sizes and time only: the prompt and the answer are the user's text.
+fn timed_complete(backend: &llm::LlmBackend, prompt: &str) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let result = backend.complete(prompt);
+    let took_ms = started.elapsed().as_millis();
+    let prompt_chars = prompt.chars().count();
+    match &result {
+        Ok(answer) => log::info!(
+            "llm {} prompt={} chars answer={} chars took={}ms",
+            backend.label(),
+            prompt_chars,
+            answer.chars().count(),
+            took_ms
+        ),
+        Err(e) => log::warn!(
+            "llm {} prompt={} chars failed after {}ms: {}",
+            backend.label(),
+            prompt_chars,
+            took_ms,
+            e
+        ),
+    }
+    result
 }
 
 /// The prompt a summary sends: the template's, or today's default when the
