@@ -12,7 +12,7 @@ not get worse, measured against known text.
 ## Measurement
 
 240 sentences from the Common Voice Portuguese test split (CC0, two sets of
-120 from different parts of the split, about 95 speakers), ggml-small, the
+120 from different parts of the split, 74 speakers), ggml-small, the
 same parameters as `transcribe_samples`, each clip transcribed with the full
 window and with `audio_ctx = min(1500, 100·secs + 100)`, in alternating order.
 WER is case-insensitive with punctuation removed.
@@ -40,8 +40,8 @@ a real voice.
   preview keep the full window.
 - `audio_ctx = min(1500, 100·secs + 100)` for clips of 2 s or more. Clips
   under 2 s keep the full window, as the issue proposed (the earlier
-  measurement saw a ~1 s clip come back empty; the Common Voice sets have
-  almost none that short, so this rule is the issue's, not measured here).
+  measurement saw a ~1 s clip come back empty; none of the 240 Common Voice
+  clips is that short, so this rule is the issue's, not measured here).
 - When the sized window returns empty text, the clip is transcribed again
   with the full window.
 - The benchmark is kept: an ignored test plus two scripts under
