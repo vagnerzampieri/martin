@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- `tauri-plugin-log = "2.10.2"`, `log = "0.4"`; npm `@tauri-apps/plugin-log` at the 2.x release matching the crate; permission `log:default` in `src-tauri/capabilities/default.json`.
+- `tauri-plugin-log = "~2.9.2"` (2.10.x needs Tauri 2.12), `log = "0.4"`; npm `@tauri-apps/plugin-log@2.9.2`; permission `log:default` in `src-tauri/capabilities/default.json`.
 - Targets `Stdout` and `LogDir { file_name: Some("martin") }`; `RotationStrategy::KeepSome(5)`; `max_file_size` **1_000_000**; `TimezoneStrategy::UseLocal`.
 - Level `Info`, or `Debug` only when env `MARTIN_LOG=debug` (case-insensitive). No `debug_assertions` switch.
 - Noisy crates (`reqwest`, `hyper`, `hyper_util`, `rustls` at least) capped at `Warn` via `level_for`.

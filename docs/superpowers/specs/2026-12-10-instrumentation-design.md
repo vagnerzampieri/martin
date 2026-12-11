@@ -29,8 +29,8 @@ Nothing is timed either. The numbers used so far (CPU Ollama at about 7 prompt a
 
 ## Constraints (verified)
 
-- `tauri-plugin-log` 2.10.2 is the newest stable release (3.0.0 is alpha only); Tauri is locked at 2.10.3. The plugin needs Rust 1.90; the machine has 1.93.1. It brings `fern`, `time` and `log` (`log` 0.4.29 is already in `Cargo.lock`).
-- Its `TargetKind::LogDir` writes to `$XDG_DATA_HOME/{identifier}/logs`, which for identifier `com.nuuvem.martin` is `~/.local/share/com.nuuvem.martin/logs/`, the folder that already holds `martin.db` and the models.
+- `tauri-plugin-log` 2.10.x requires Tauri `^2.12`; Tauri is locked at 2.10.3, and adding 2.10.2 would re-resolve the lockfile and need rustc 1.94. **Use `~2.9.2`** (requires Tauri `^2.10` and Rust 1.77.2; it adds only new packages to `Cargo.lock`), with npm `@tauri-apps/plugin-log` 2.9.2. It brings `fern`, `time` and `log` (`log` 0.4.29 is already in `Cargo.lock`). *(Corrected during implementation: the first version of this spec said 2.10.2 matched Tauri 2.10.)*
+- Its `TargetKind::LogDir` (same in 2.9.2) writes to `$XDG_DATA_HOME/{identifier}/logs`, which for identifier `com.nuuvem.martin` is `~/.local/share/com.nuuvem.martin/logs/`, the folder that already holds `martin.db` and the models.
 - Its defaults are unsuitable: one file (`RotationStrategy::KeepOne`) of 40 000 bytes, deleted when full, with UTC timestamps.
 - The frontend side needs the npm package `@tauri-apps/plugin-log` and the `log:default` permission in `src-tauri/capabilities/default.json`.
 - Existing call sites: `lib.rs` (20), `transcribe/job.rs` (12), `audio/capture.rs` (5), `global_dictation/controller.rs` (5), `dictation.rs` (4), `auto_title.rs` (3), and 1–2 each in `audio/import.rs`, `audio/system/pipewire.rs`, `global_dictation/clipboard.rs`, `global_dictation/mic.rs`. The two `println!` in `llm/` are inside ignored tests and stay.

@@ -4,6 +4,7 @@ mod db;
 mod dictation;
 mod global_dictation;
 mod llm;
+mod logging;
 mod model;
 mod postprocess;
 mod transcribe;
@@ -1119,6 +1120,7 @@ pub fn run() {
     whisper_rs::install_logging_hooks();
 
     tauri::Builder::default()
+        .plugin(logging::plugin())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
