@@ -6,6 +6,7 @@
     import History from "../lib/History.svelte";
     import TranscriptionView from "../lib/TranscriptionView.svelte";
     import { invoke } from "@tauri-apps/api/core";
+    import { logError } from "../lib/log.js";
     import { onMount } from "svelte";
     import ModelDownload from "../lib/ModelDownload.svelte";
     import { appBusy } from "../lib/appBusy.js";
@@ -44,7 +45,7 @@
             checkingModel = false;
 
             await initFinalizeListeners();
-        })().catch(console.error);
+        })().catch((e) => logError("startup", e));
 
         /** @param {Event} e */
         const onComplete = (e) => {

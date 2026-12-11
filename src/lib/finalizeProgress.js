@@ -1,6 +1,7 @@
 import { writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { logError } from "./log.js";
 
 // Global, single-source-of-truth state for the pending-file finalize that
 // the chunked/sequential transcription path produces. The dictation finalize
@@ -108,6 +109,6 @@ export async function requestCancel() {
     try {
         await invoke("cancel_job");
     } catch (e) {
-        console.error("[finalize] cancel_job failed:", e);
+        logError("finalize", `cancel_job failed: ${e}`);
     }
 }

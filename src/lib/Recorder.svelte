@@ -1,4 +1,5 @@
 <script>
+    import { logError, logInfo } from "./log.js";
     import { invoke } from "@tauri-apps/api/core";
     import { open } from "@tauri-apps/plugin-dialog";
     import { onMount, onDestroy } from "svelte";
@@ -72,7 +73,7 @@
     async function importAudio() {
         try {
             error = "";
-            console.log("[import] opening file dialog");
+            logInfo("import", "opening file dialog");
             const selected = await open({
                 multiple: false,
                 filters: [
@@ -83,18 +84,18 @@
                 ],
             });
             if (typeof selected !== "string") {
-                console.log("[import] dialog dismissed (no file selected):", selected);
+                logInfo("import", "dialog dismissed, no file selected");
                 return; // user cancelled
             }
-            console.log("[import] selected:", selected);
+            logInfo("import", `selected ${selected}`);
             importing = true;
             const pending = await invoke("import_audio_file", {
                 path: selected,
             });
-            console.log("[import] pending created:", pending);
+            logInfo("import", `pending created id=${pending.id}`);
             pendingRecordings = [pending, ...pendingRecordings];
         } catch (e) {
-            console.error("[import] failed:", e);
+            logError("import", e);
             error = `${t("importError")}: ${e}`;
         } finally {
             importing = false;

@@ -165,6 +165,10 @@ The dictation also reacts to silence:
 - A pause of **~5 seconds** commits the current text and starts a new
   paragraph automatically — useful when you stop to think between thoughts
 
+### Logs
+
+Martin writes its log to `~/.local/share/com.nuuvem.martin/logs/martin.log` and also prints it to the terminal. The file rotates at 1 MB and keeps the 5 most recent files, so it never takes more than about 5 MB. Each line has the local time and a level. Timing lines show how long Whisper took (with its real-time factor), each AI call and each global dictation. Run with `MARTIN_LOG=debug` for per-step detail. The log holds ids, sizes, durations and errors, never transcript text, prompts or summaries.
+
 ## How audio capture works
 
 ### Recording mode
@@ -219,6 +223,8 @@ Build release packages with `./scripts/build-release.sh`, not `cargo tauri build
 ```
 src-tauri/src/
 ├── lib.rs              # Tauri commands, app state
+├── logging.rs          # Log file, rotation and level (MARTIN_LOG)
+├── timing.rs           # Real-time factor for timing lines
 ├── auto_title.rs       # Background AI title for a finished transcription (opt-in)
 ├── audio/
 │   ├── capture.rs      # Mic (cpal) + system audio (pw-record)
@@ -265,6 +271,7 @@ src/
 │   ├── ModelDownload.svelte # Model download progress overlay
 │   ├── History.svelte  # Transcription list
 │   ├── titles.js       # Title event and rename helpers
+│   ├── log.js          # Frontend lines for the log file
 │   └── TranscriptionView.svelte  # View + rename + copy + summarize with a template
 └── routes/
     └── +page.svelte    # Main page (three tabs: Record / Dictation / History)

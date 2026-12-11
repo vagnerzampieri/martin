@@ -116,6 +116,7 @@ The framework conventions are the default. Extract abstractions only when comple
 ## Code Style
 
 ### Rust
+- Log with the `log` macros (`error!`, `warn!`, `info!`, `debug!`), never `eprintln!`; they reach `martin.log` through `logging.rs`. Never log transcript text, prompts, summaries or titles: ids, sizes and durations only.
 - Follow `rustfmt` defaults. Run `cargo fmt` before every commit.
 - Run `cargo clippy` and fix all warnings — clippy knows more Rust idioms than you remember.
 - Use `snake_case` for functions and variables, `CamelCase` for types and traits, `SCREAMING_SNAKE_CASE` for constants.

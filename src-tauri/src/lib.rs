@@ -1161,6 +1161,8 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            // Marks where each run starts in a file shared by many runs.
+            log::info!("martin {} started", env!("CARGO_PKG_VERSION"));
             let data_dir = app
                 .path()
                 .app_data_dir()
