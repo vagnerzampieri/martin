@@ -132,12 +132,12 @@ jobs:
             python scripts/smoke-test.py "$(command -v martin)" smoke-input/ggml-small.bin smoke-input/jfk.wav screenshots
       - if: runner.os == 'Windows'
         run: |
-          installer=$(cygpath -w installers/*.exe)
+          installer=$(cygpath -w installers/nsis/*.exe)
           powershell -Command "Start-Process -Wait -FilePath '$installer' -ArgumentList '/S'"
           python scripts/smoke-test.py "$LOCALAPPDATA/martin/martin.exe" smoke-input/ggml-small.bin smoke-input/jfk.wav screenshots
       - if: runner.os == 'macOS'
         run: |
-          hdiutil attach installers/*.dmg -mountpoint /tmp/martin-dmg -nobrowse
+          hdiutil attach installers/dmg/*.dmg -mountpoint /tmp/martin-dmg -nobrowse
           cp -R /tmp/martin-dmg/martin.app /Applications/
           codesign --verify --deep --strict --verbose=2 /Applications/martin.app
           plutil -extract NSMicrophoneUsageDescription raw /Applications/martin.app/Contents/Info.plist

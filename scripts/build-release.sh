@@ -31,5 +31,5 @@ cd "$root/src-tauri"
 cargo clean --release -p whisper-rs-sys
 (cd "$root" && npx --no-install tauri build "$@")
 
-build_dir=$(find target/release/build -path '*whisper-rs-sys-*/out/build' -type d 2>/dev/null | head -n 1 || true)
+build_dir=$(find target/release/build -path '*/whisper-rs-sys*/out/build' -type d 2>/dev/null | head -n 1 || true)
 "$root/scripts/check-portable-whisper.sh" "${build_dir:-target/release/build/whisper-rs-sys-missing}"
