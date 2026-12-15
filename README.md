@@ -6,17 +6,21 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 
 ## Screenshots
 
-| Recorder | Recording in progress |
-|----------|-----------------------|
-| ![Recorder](docs/images/recorder.png) | ![Recording](docs/images/recorder-recording.png) |
+| Recorder and pending recordings | Recording with live transcription |
+|---------------------------------|-----------------------------------|
+| ![Recorder and pending recordings](docs/images/recorder-pending.png) | ![Recording with live transcription](docs/images/recorder-recording.png) |
 
-| Pending recordings | Finalizing transcription |
-|--------------------|--------------------------|
-| ![Pending](docs/images/recorder-pending.png) | ![Finalizing](docs/images/finalizing.png) |
+| Dictation | Finalizing transcription |
+|-----------|--------------------------|
+| ![Dictation](docs/images/dictation.png) | ![Finalizing transcription](docs/images/finalizing.png) |
 
-| History | Summary |
-|---------|---------|
-| ![History](docs/images/history.png) | ![Summary](docs/images/summary.png) |
+| History | Search |
+|---------|--------|
+| ![History](docs/images/history.png) | ![Search](docs/images/search.png) |
+
+| Transcription with You/Others | Summary and questions |
+|-------------------------------|-----------------------|
+| ![Transcription with You/Others](docs/images/transcription.png) | ![Summary and questions](docs/images/summary.png) |
 
 ## Features
 
