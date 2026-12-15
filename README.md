@@ -1,6 +1,6 @@
 # martin
 
-Privacy-first meeting transcriber and dictation tool for Linux. Records microphone and system audio, transcribes locally with Whisper, stores results in SQLite. No cloud, no internet — your audio never leaves your machine.
+Privacy-first meeting transcriber and dictation tool for Linux. Records microphone and system audio, transcribes locally with Whisper, stores results in SQLite. Your audio never leaves your machine, and after the model download transcription needs no internet. AI summaries are optional and run on a local Ollama model or on Claude, in the cloud.
 
 Two modes: **Record** meetings with dual audio capture (mic + system), or **Dictate** with real-time speech-to-text that shows words as you speak.
 
@@ -48,7 +48,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Record while transcribing** — start a new recording or import another file while a previous transcription is still finalizing; progress is shown as a non-modal banner at the top of the app and stays visible across tabs
 - **Cancel a transcription** — stop a transcription that is still running; the recording stays in the pending list
 - **Live transcription preview (opt-in)** — turn on **Show live transcription** / **Mostrar transcrição ao vivo** before or during a recording to see the text of both the mic and system audio as it is spoken; the preview is never saved, the stored transcription still comes from the full recording
-- **Timestamped segments** — each transcribed passage is stored with its start and end time, ready for subtitle export and speaker separation
+- **Timestamped segments** — each transcribed passage is stored with its start and end time, used for SRT export and the You / Others labels
 
 ### Dictation mode
 - **Real-time transcription** — speaks and sees text appear live as you talk
@@ -56,12 +56,12 @@ The interface follows the system language, Portuguese or English. The content be
 - **Three-state indicator** — Listening / Processing / Paused, so you know what the app is doing
 - **VU meter** — visual confirmation that the microphone is picking up your voice
 - **Provisional vs stable text** — recently transcribed text shown in gray italic (may still be refined), confirmed text in normal style
-- **Automatic paragraphs** — long pauses (>2.5s) become paragraph breaks in the output
+- **Automatic paragraphs** — long pauses (about 5 s) become paragraph breaks in the output
 - **Voice formatting commands** — say "novo parágrafo", "nova linha", "ponto final", "vírgula", "ponto de interrogação", "ponto de exclamação", "abre aspas", "fecha aspas" to insert formatting
 - **Smart capitalization** — sentences are capitalized automatically and punctuation spacing is normalized
 - **Silence-aware** — skips whisper passes during silence to save CPU
-- **Continuous auto-save** — partial transcript is persisted every 5 seconds; nothing is lost if the app crashes
-- **Audio preserved** — raw mic audio is saved as a WAV alongside the transcript so you can reprocess later if needed
+- **Continuous auto-save** — the transcript is saved every 5 seconds, so a crash loses only the last few seconds of text
+- **Audio preserved** — raw mic audio is kept as `dictation_<timestamp>.wav` in `~/.local/share/com.nuuvem.martin/`; martin does not delete it, even when you delete the dictation from the history
 - **Global dictation** — hold Ctrl+Alt+Space in any app, speak, release, and the text is pasted where the cursor is (see [Global dictation](#global-dictation))
 
 ### General
@@ -77,7 +77,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Chat with a transcription** — ask free-form questions about a transcription ("what was decided about X?", "list every deadline") and get answers from the same AI backend; the conversation is kept per transcription and can be cleared
 - **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
 - **Titles** — rename any transcription from its view; optionally, turn on "Generate titles automatically" in the AI settings and the chosen backend titles each finished transcription from its first 3000 characters (off by default, since with Claude that text leaves your computer)
-- **Privacy first** — audio files deleted after transcription, data stays in local SQLite
+- **Privacy first** — transcription runs locally and the data stays in a local SQLite database. A recording's audio is deleted once it is transcribed; dictation audio is kept (see [Dictation mode](#dictation-mode)). With Claude as the AI backend, the transcript text goes to the cloud for summaries, questions and automatic titles; with Ollama it stays on your machine
 
 ## Requirements
 
@@ -168,6 +168,24 @@ If you deny **Allow remote interaction**, global dictation stays on but only cop
 
 Click **Glossário** / **Glossary** in the header to add terms such as foreign author names, institution acronyms or project names. martin passes them to Whisper as a recognition hint on every recording, import and dictation. Only about 60 to 80 terms fit in the hint, so add the ones that show up most. A change takes effect on the next transcription, not on one already running.
 
+### AI backend
+
+Summaries, questions and automatic titles need one of two backends. Pick it under **IA** / **AI** in the header:
+
+- **Ollama (local, offline)** — install [Ollama](https://ollama.com), start it with `ollama serve` and get a model with `ollama pull <model>`. The text stays on your machine.
+- **Claude CLI (cloud)** — install [Claude Code](https://claude.com/claude-code) and sign in. The text of the transcription is sent to Claude.
+
+If you have not picked one and only one is available, martin uses that one. Recording, dictation and search work without either.
+
+### Using a transcription
+
+Open a transcription from the **Histórico** / **History** tab. The search box there matches words in the title, text and summary.
+
+- **Summary** — pick a template and click **Resumir** / **Summarize**. To try another template, pick it and click **Refazer resumo** / **Redo summary**. Edit or add templates under **Templates** in the header; `{transcript}` marks where the text goes.
+- **Questions** — type under **Perguntas sobre a transcrição** / **Ask about this transcription**. With a local model the first question can take a few minutes, because the model reads the whole transcript first.
+- **Export** — click **Exportar** / **Export** and choose Markdown, text or SRT subtitles. SRT needs timed segments, so it is not available for dictations.
+- **Title** — click **Renomear** / **Rename**.
+
 ### Voice commands (Portuguese)
 
 Speak these phrases mid-dictation to insert punctuation or formatting.
@@ -219,7 +237,7 @@ Captures microphone audio via cpal and transcribes in real time:
 - Every ~500ms, the transcription loop drains new samples, measures RMS, and skips the whisper pass if the chunk is silent
 - When there is enough new audio, the full accumulated buffer is converted to mono 16kHz and sent to Whisper for re-transcription (this is what keeps the output accurate — Whisper self-corrects with more context)
 - The output passes through a text-normalization pipeline (voice command substitution → punctuation spacing → whitespace collapse → sentence capitalization) before being emitted
-- A pause longer than ~2.5s commits the current text as a segment and inserts a paragraph break (`\n\n`) before the next segment
+- A pause of about 5 s commits the current text as a segment and inserts a paragraph break (`\n\n`) before the next segment
 - When the buffer exceeds 120 seconds, the current segment is committed (reusing the last transcription) and a new buffer starts
 - The mic audio is written to a WAV file in real time, so the audio is available for reprocessing after the session ends
 - The partial transcription row is created on `Start Dictation` and updated every ~5s during the session; on `Stop Dictation` the same row is finalized
@@ -258,6 +276,8 @@ src-tauri/src/
 ├── auto_title.rs       # Background AI title for a finished transcription (opt-in)
 ├── audio/
 │   ├── capture.rs      # Mic (cpal) + system audio (pw-record)
+│   ├── mic_input.rs    # Default microphone, shared by recording and both dictations
+│   ├── system/         # System audio per platform (PipeWire on Linux)
 │   ├── import.rs       # Decode external audio files (Symphonia) → mono WAV
 │   ├── mix.rs          # WAV mixing (mic + system → single file)
 │   ├── activity.rs     # Each track's level per 100 ms, measured while mixing
@@ -287,6 +307,9 @@ src-tauri/src/
     ├── whisper.rs      # Whisper transcription + WAV loading + resampling
     ├── segment.rs      # Timestamped transcript segment, with its speaker
     ├── speakers.rs     # Labels segments You/Others from track activity; the dialogue for prompts
+    ├── model_cache.rs  # The one Whisper model in memory: loads on demand, unloads when idle
+    ├── shared_transcriber.rs # Rules for sharing that model between jobs and dictation
+    ├── cpu.rs          # Checks the CPU can run the build
     ├── glossary.rs     # Glossary terms → Whisper initial prompt
     └── job.rs          # Finalize worker + cancel/progress orchestration
 
@@ -309,6 +332,18 @@ src/
 │   ├── FinalizeBanner.svelte # Non-modal banner for pending-file finalize
 │   ├── ModelDownload.svelte # Model download progress overlay
 │   ├── History.svelte  # Transcription list
+│   ├── TranscriptChat.svelte # Questions about a transcription
+│   ├── chat.js         # Chat helpers and error messages
+│   ├── AiSettings.svelte # AI backend and automatic titles modal
+│   ├── aiStatus.js     # What the summary button does for each AI status
+│   ├── promptTemplates.js # Shared template list and error messages
+│   ├── ExportMenu.svelte # Export button and format menu
+│   ├── export.js       # Markdown, text and SRT output
+│   ├── dialogue.js     # Groups segments into You/Others turns
+│   ├── highlight.js    # Marks the searched words
+│   ├── keepLatest.js   # Ignores results of outdated async calls
+│   ├── liveText.js     # Builds the live text of a running transcription
+│   ├── transcribeBlock.js # Why a pending recording cannot be transcribed now
 │   ├── titles.js       # Title event and rename helpers
 │   ├── log.js          # Frontend lines for the log file
 │   └── TranscriptionView.svelte  # View + rename + copy + summarize with a template
