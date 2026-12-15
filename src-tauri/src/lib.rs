@@ -2,6 +2,7 @@ mod audio;
 mod auto_title;
 mod db;
 mod dictation;
+mod dictation_audio;
 mod global_dictation;
 mod live_preview;
 mod llm;
@@ -25,6 +26,7 @@ use global_dictation::launch;
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{ChatMessage, PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
 use dictation::DictationSession;
+use dictation_audio::UnclaimedAudio;
 use live_preview::pipeline::{PassResult, PipelineConfig, PreviewEvent};
 use live_preview::system_tail::SystemTail;
 use live_preview::LivePreview;
@@ -380,7 +382,7 @@ fn write_export(path: &Path, contents: &str, overwrite: bool) -> Result<(), Stri
 #[tauri::command]
 fn delete_transcription(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.delete(id)
+    dictation_audio::delete_transcription(&store, id)
 }
 
 #[tauri::command]
@@ -823,12 +825,15 @@ async fn start_dictation(
         .await
         .map_err(|e| format!("Model check failed: {}", e))??;
 
-    let mut session = DictationSession::new();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("System clock error: {}", e))?
         .as_millis();
-    let audio_path = state.data_dir.join(format!("dictation_{}.wav", timestamp));
+    let audio_path = dictation_audio::path_for(&state.data_dir, timestamp);
+    // Before the session, so on an early return the session closes the file
+    // first and the file is then deleted.
+    let unclaimed_audio = UnclaimedAudio::new(audio_path.clone());
+    let mut session = DictationSession::new();
     session.start(audio_path)?;
 
     let buffer = session.buffer();
@@ -853,6 +858,7 @@ async fn start_dictation(
 
     let state_for_loop = session.state();
     let last_transcribed_atom_for_loop = session.last_transcribed_raw_len();
+    let nothing_lost_for_loop = session.nothing_lost();
     let pending_paragraph_atom_for_loop = session.pending_paragraph_break_flag();
     let store_for_loop = state.store.clone();
     let now = std::time::SystemTime::now()
@@ -863,9 +869,7 @@ async fn start_dictation(
     let partial_id = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let id = store.insert_partial(&title, &language)?;
-        if let Some(path) = session.audio_path() {
-            let _ = store.set_audio_path(id, &path.to_string_lossy());
-        }
+        unclaimed_audio.claim(&store, id)?;
         id
     };
     let app_for_loop = app_handle.clone();
@@ -880,6 +884,7 @@ async fn start_dictation(
             final_audio_out,
             state_for_loop,
             last_transcribed_atom_for_loop,
+            nothing_lost_for_loop,
             pending_paragraph_atom_for_loop,
             &transcriber,
             &language_owned,
@@ -934,15 +939,19 @@ async fn stop_dictation(
     let source_rate = session.source_rate();
     let channels = session.channels();
 
-    // Snapshot atomics before the session is joined+taken.
+    session.stop_and_join();
+
+    // Read only after the join: the pass running when the user stopped may
+    // still move these, and an older length would not match the final audio.
     let last_transcribed_raw_len = session
         .last_transcribed_raw_len()
         .load(std::sync::atomic::Ordering::Acquire);
     let pending_paragraph_break = session
         .pending_paragraph_break_flag()
         .load(std::sync::atomic::Ordering::Acquire);
-
-    session.stop_and_join();
+    let nothing_lost = session
+        .nothing_lost()
+        .load(std::sync::atomic::Ordering::Acquire);
 
     // After join: raw audio (device rate, multi-channel) is in final_audio.
     // The un-transcribed tail is the slice after `last_transcribed_raw_len`.
@@ -1009,6 +1018,14 @@ async fn stop_dictation(
             let store = state.store.lock().map_err(|e| e.to_string())?;
             store.update_text(id, &final_text, duration_secs)?;
             store.mark_complete(id)?;
+            if nothing_lost {
+                dictation_audio::discard(&store, id);
+            } else {
+                log::warn!(
+                    "dictation id={}: part of it was not transcribed; audio kept",
+                    id
+                );
+            }
             store.get(id)?
         };
 
@@ -1048,7 +1065,7 @@ async fn stop_dictation(
         format!("{} ", last_full_trimmed)
     };
 
-    let mut job = TranscriptionJob::new(id, JobKind::Dictation);
+    let mut job = TranscriptionJob::new(id, JobKind::Dictation { nothing_lost });
     job.committed_text = committed_prefix;
     let job_id = job.id;
     let samples = tail_samples;
@@ -1191,11 +1208,19 @@ pub fn run() {
 
             let store = Store::new(&db_path).expect("Failed to initialize database");
 
-            let swept = store
-                .delete_empty_partials()
+            let swept = dictation_audio::sweep_empty_partials(&store)
                 .expect("Failed to sweep empty partials on startup");
             if swept > 0 {
                 log::info!("startup: swept {} empty partial transcription(s)", swept);
+            }
+
+            match dictation_audio::remove_orphans(&store, &data_dir) {
+                Ok(0) => {}
+                Ok(count) => log::info!(
+                    "startup: deleted {} orphaned dictation audio file(s)",
+                    count
+                ),
+                Err(e) => log::warn!("startup: orphaned dictation audio not checked: {}", e),
             }
 
             let model_cache = std::sync::Arc::new(ModelCache::for_data_dir(data_dir.clone()));
