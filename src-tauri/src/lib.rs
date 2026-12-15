@@ -1154,12 +1154,13 @@ async fn set_global_dictation(
     enabled: bool,
     language: String,
 ) -> Result<GlobalDictationStatus, String> {
-    if enabled {
-        check_cpu_support()?;
+    let ui_language = language.clone();
+    let status = if enabled {
         launch::enable(app_handle, language, Trigger::User).await
     } else {
         controller::disable(&app_handle, &language).await
-    }
+    };
+    status.map_err(|e| e.message(&ui_language))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

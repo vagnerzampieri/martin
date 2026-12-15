@@ -1,7 +1,6 @@
+use super::error::{CopyReason, DictationError};
+
 pub const RESTORE_DELAY_MS: u64 = 500;
-/// How much dictated text a clipboard failure message carries, so the user
-/// can still copy it from the notification.
-pub const LOST_TEXT_MAX_CHARS: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -26,7 +25,7 @@ pub enum Delivery {
     /// clipboard, so restore only `RESTORE_DELAY_MS` later.
     Pasted(PendingRestore),
     CopiedOnly {
-        reason: String,
+        reason: CopyReason,
     },
 }
 
@@ -36,7 +35,7 @@ pub fn deliver(
     text: &str,
     clipboard: &mut dyn Clipboard,
     key: Option<&dyn PasteKey>,
-) -> Result<Delivery, String> {
+) -> Result<Delivery, DictationError> {
     let previous = Previous {
         clipboard: clipboard.read_text(Selection::Clipboard),
         primary: clipboard.read_text(Selection::Primary),
@@ -44,10 +43,14 @@ pub fn deliver(
     write_both(clipboard, text)?;
 
     let Some(key) = key else {
-        return Ok(copied_only("no paste key backend"));
+        return Ok(Delivery::CopiedOnly {
+            reason: CopyReason::NoPasteKey,
+        });
     };
     if let Err(reason) = key.send() {
-        return Ok(copied_only(&reason));
+        return Ok(Delivery::CopiedOnly {
+            reason: CopyReason::PasteFailed(reason),
+        });
     }
     Ok(Delivery::Pasted(PendingRestore {
         previous,
@@ -83,10 +86,10 @@ struct Previous {
     primary: Option<String>,
 }
 
-fn write_both(clipboard: &mut dyn Clipboard, text: &str) -> Result<(), String> {
+fn write_both(clipboard: &mut dyn Clipboard, text: &str) -> Result<(), DictationError> {
     clipboard
         .write_text(Selection::Clipboard, text)
-        .map_err(|e| lost_text_message(&e, text))?;
+        .map_err(|e| DictationError::text_lost(e, text))?;
     // Best-effort: CLIPBOARD already holds the text, so paste can proceed.
     if let Err(e) = clipboard.write_text(Selection::Primary, text) {
         log::warn!("primary selection write failed: {e}");
@@ -104,21 +107,6 @@ fn restore(clipboard: &mut dyn Clipboard, previous: Previous, dictated: &str) {
         if let Err(e) = restore_if_untouched(clipboard, selection, previous, dictated) {
             log::warn!("{selection:?} restore failed: {e}");
         }
-    }
-}
-
-/// Text that never reached the clipboard would otherwise be gone.
-fn lost_text_message(error: &str, text: &str) -> String {
-    let mut kept: String = text.chars().take(LOST_TEXT_MAX_CHARS).collect();
-    if kept.len() < text.len() {
-        kept.push('…');
-    }
-    format!("Clipboard write failed ({error}). Dictated text: {kept}")
-}
-
-fn copied_only(reason: &str) -> Delivery {
-    Delivery::CopiedOnly {
-        reason: reason.to_string(),
     }
 }
 
@@ -354,7 +342,7 @@ mod tests {
         assert_eq!(
             result,
             Ok(Delivery::CopiedOnly {
-                reason: "portal denied".into()
+                reason: CopyReason::PasteFailed("portal denied".into())
             })
         );
         assert_eq!(clipboard.content(), Some("dictated".to_string()));
@@ -367,7 +355,7 @@ mod tests {
         assert_eq!(
             result,
             Ok(Delivery::CopiedOnly {
-                reason: "no paste key backend".into()
+                reason: CopyReason::NoPasteKey
             })
         );
         assert_eq!(clipboard.content(), Some("dictated".to_string()));
@@ -397,23 +385,11 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let result = deliver("olá mundo", &mut clipboard, None);
-        let message = result.unwrap_err();
-        assert!(message.contains("write failed"), "{message}");
-        assert!(message.contains("olá mundo"), "{message}");
-    }
-
-    #[test]
-    fn clipboard_write_error_truncates_long_text() {
-        let mut clipboard = FakeClipboard {
-            fail_write: true,
-            ..Default::default()
-        };
-        let long = "é".repeat(LOST_TEXT_MAX_CHARS + 100);
-        let message = deliver(&long, &mut clipboard, None).unwrap_err();
-        let kept = message.chars().filter(|c| *c == 'é').count();
-        assert_eq!(kept, LOST_TEXT_MAX_CHARS);
-        assert!(message.ends_with('…'), "{message}");
+        let error = deliver("olá mundo", &mut clipboard, None).unwrap_err();
+        assert_eq!(
+            error,
+            DictationError::text_lost("write failed".to_string(), "olá mundo")
+        );
     }
 
     fn with_selections(clipboard: &str, primary: &str) -> FakeClipboard {

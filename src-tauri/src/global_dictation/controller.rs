@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use super::clipboard::{ArboardClipboard, PasteKey};
+use super::error::DictationError;
 use super::hotkey::{self, HotkeyBackend, HotkeyEvent, PLUGIN_SHORTCUT};
 use super::paste_key::{self, EnigoPasteKey, PasteBackend};
 use super::service::{self, Deps, MicRecorder, ModelHooks};
@@ -158,14 +159,20 @@ fn emit_status(app: &AppHandle) {
     }
 }
 
-pub async fn disable(app: &AppHandle, language: &str) -> Result<GlobalDictationStatus, String> {
+pub async fn disable(
+    app: &AppHandle,
+    language: &str,
+) -> Result<GlobalDictationStatus, DictationError> {
     let _toggle = TOGGLE_LOCK.lock().await;
     let result = disable_locked(app, language);
     emit_status(app);
     result
 }
 
-fn disable_locked(app: &AppHandle, language: &str) -> Result<GlobalDictationStatus, String> {
+fn disable_locked(
+    app: &AppHandle,
+    language: &str,
+) -> Result<GlobalDictationStatus, DictationError> {
     let state = app.state::<AppState>();
     state.global_dictation.stop();
     state.global_dictation.set_last_error(None);
@@ -182,7 +189,7 @@ pub async fn enable(
     language: &str,
     model: ModelHooks,
     trigger: Trigger,
-) -> Result<GlobalDictationStatus, String> {
+) -> Result<GlobalDictationStatus, DictationError> {
     let _toggle = TOGGLE_LOCK.lock().await;
     let result = enable_locked(app, language, model, trigger).await;
     emit_status(app);
@@ -194,7 +201,7 @@ async fn enable_locked(
     language: &str,
     model: ModelHooks,
     trigger: Trigger,
-) -> Result<GlobalDictationStatus, String> {
+) -> Result<GlobalDictationStatus, DictationError> {
     if trigger == Trigger::Startup && !restore_wanted(app) {
         return Ok(status(app));
     }
@@ -210,12 +217,14 @@ async fn enable_locked(
                 .global_dictation
                 .handle
                 .lock()
-                .map_err(|e| e.to_string())? = Some(handle);
+                .map_err(|e| DictationError::Start(e.to_string()))? = Some(handle);
             state.global_dictation.set_last_error(None);
             write_setting(&store, ENABLED_KEY, "true")?;
             Ok(status)
         }
-        Err(reason) => {
+        Err(error) => {
+            log::warn!("global dictation not enabled: {error}");
+            let reason = error.message(language);
             if let Some(value) = enabled_value_after_failure(trigger) {
                 write_setting(&store, ENABLED_KEY, value)?;
             }
@@ -230,35 +239,37 @@ async fn start(
     store: &Arc<Mutex<Store>>,
     language: &str,
     model: ModelHooks,
-) -> Result<GlobalDictationHandle, String> {
-    let clipboard = ArboardClipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+) -> Result<GlobalDictationHandle, DictationError> {
+    let clipboard = ArboardClipboard::new().map_err(DictationError::ClipboardUnavailable)?;
     let backend = hotkey::choose_hotkey_backend(std::env::consts::OS, wayland_display().as_deref());
     let (tx, rx) = channel();
     let hotkey = start_hotkey(app, &backend, tx)
         .await
-        .map_err(|e| format!("Shortcut unavailable on this desktop: {e}"))?;
+        .map_err(DictationError::Shortcut)?;
     let (paste_key, warning) = match connect_paste_key(store).await {
         Ok(key) => (Some(key), None),
-        Err(e) => (
-            None,
-            Some(format!("Paste key unavailable, text is only copied: {e}")),
-        ),
+        Err(e) => {
+            let error = DictationError::PasteKey(e);
+            log::warn!("global dictation: {error}");
+            (None, Some(error.message(language)))
+        }
     };
     let deps = Deps {
+        language: language.to_string(),
         recorder: Box::new(MicRecorder::default()),
         warm_model: model.warm,
         transcribe: model.transcribe,
         clipboard: Box::new(clipboard),
         paste_key,
         emit: emitter(app),
-        notify: copied_notifier(app, language),
+        notify: notifier(app),
         now_ms: monotonic_ms(),
         wait: Box::new(|ms| std::thread::sleep(Duration::from_millis(ms))),
     };
     std::thread::Builder::new()
         .name("global-dictation".to_string())
         .spawn(move || service::run(rx, deps))
-        .map_err(|e| format!("Failed to start global dictation: {e}"))?;
+        .map_err(|e| DictationError::Start(e.to_string()))?;
     Ok(GlobalDictationHandle {
         _hotkey: hotkey,
         backend,
@@ -327,17 +338,9 @@ fn emitter(app: &AppHandle) -> Box<dyn Fn(StatePayload) + Send> {
     })
 }
 
-fn copied_notifier(app: &AppHandle, language: &str) -> Box<dyn Fn(&str) + Send> {
+fn notifier(app: &AppHandle) -> Box<dyn Fn(&str) + Send> {
     let app = app.clone();
-    let language = language.to_string();
-    Box::new(move |reason| notify(&app, &copied_only_message(&language, reason)))
-}
-
-pub fn copied_only_message(language: &str, reason: &str) -> String {
-    match language {
-        "pt" => format!("Texto copiado. Cole com Ctrl+V. ({reason})"),
-        _ => format!("Text copied. Paste it with Ctrl+V. ({reason})"),
-    }
+    Box::new(move |message| notify(&app, message))
 }
 
 pub fn notify(app: &AppHandle, body: &str) {
@@ -361,11 +364,12 @@ pub fn read_setting(store: &Arc<Mutex<Store>>, key: &str) -> Result<Option<Strin
     store.lock().map_err(|e| e.to_string())?.get_setting(key)
 }
 
-fn write_setting(store: &Arc<Mutex<Store>>, key: &str, value: &str) -> Result<(), String> {
+fn write_setting(store: &Arc<Mutex<Store>>, key: &str, value: &str) -> Result<(), DictationError> {
     store
         .lock()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| DictationError::Settings(e.to_string()))?
         .set_setting(key, value)
+        .map_err(DictationError::Settings)
 }
 
 #[cfg(test)]
@@ -388,18 +392,6 @@ mod tests {
         assert_eq!(disabled.backend, None);
         assert_eq!(disabled.shortcut, "Ctrl+Alt+Space");
         assert_eq!(disabled.error.as_deref(), Some("denied"));
-    }
-
-    #[test]
-    fn copied_only_message_follows_language() {
-        assert_eq!(
-            copied_only_message("pt", "denied"),
-            "Texto copiado. Cole com Ctrl+V. (denied)"
-        );
-        assert_eq!(
-            copied_only_message("en", "denied"),
-            "Text copied. Paste it with Ctrl+V. (denied)"
-        );
     }
 
     #[test]

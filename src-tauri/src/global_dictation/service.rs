@@ -2,6 +2,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use super::clipboard::{deliver, Clipboard, Delivery, PasteKey, PendingRestore, RESTORE_DELAY_MS};
+use super::error::{CopyReason, DictationError};
 use super::hotkey::HotkeyEvent;
 use super::mic::MicCapture;
 use super::push_to_talk::{should_transcribe, Action, Phase, PushToTalk};
@@ -13,7 +14,7 @@ pub const MAX_HOLD_MS: u64 = 300_000;
 
 /// Source of mono 16 kHz samples, started on press and stopped on release.
 pub trait Recorder {
-    fn start(&mut self) -> Result<(), String>;
+    fn start(&mut self) -> Result<(), DictationError>;
     fn stop(&mut self) -> Vec<f32>;
 }
 
@@ -23,7 +24,7 @@ pub struct MicRecorder {
 }
 
 impl Recorder for MicRecorder {
-    fn start(&mut self) -> Result<(), String> {
+    fn start(&mut self) -> Result<(), DictationError> {
         self.capture = Some(MicCapture::start()?);
         Ok(())
     }
@@ -51,7 +52,7 @@ pub enum ModelWait {
 }
 
 pub type Transcribe =
-    Box<dyn Fn(&[f32], &dyn Fn(ModelWait)) -> Result<DictatedText, String> + Send>;
+    Box<dyn Fn(&[f32], &dyn Fn(ModelWait)) -> Result<DictatedText, DictationError> + Send>;
 
 /// Starts loading the model and returns at once.
 pub type WarmModel = Box<dyn Fn() + Send>;
@@ -63,6 +64,8 @@ pub struct ModelHooks {
 }
 
 pub struct Deps {
+    /// UI language of the messages shown to the user.
+    pub language: String,
     pub recorder: Box<dyn Recorder + Send>,
     pub warm_model: WarmModel,
     pub transcribe: Transcribe,
@@ -204,14 +207,14 @@ fn finish_capture(
             finish_restore(deps, restore);
             *restore = deliver_text(deps, &dictated, timing);
         }
-        Some(Err(message)) => {
+        Some(Err(error)) => {
             log::error!(
                 "global dictation held={}ms transcribe={}ms outcome=failed: {}",
                 held_ms,
                 transcribe_ms,
-                message
+                error
             );
-            emit_state(deps, "error", Some(message))
+            emit_error(deps, &error)
         }
         None => {}
     }
@@ -222,6 +225,10 @@ fn emit_state(deps: &Deps, state: &'static str, message: Option<String>) {
     (deps.emit)(StatePayload { state, message });
 }
 
+fn emit_error(deps: &Deps, error: &DictationError) {
+    emit_state(deps, "error", Some(error.message(&deps.language)));
+}
+
 fn start_capture(deps: &mut Deps) -> bool {
     match deps.recorder.start() {
         Ok(()) => {
@@ -230,8 +237,9 @@ fn start_capture(deps: &mut Deps) -> bool {
             emit_state(deps, "recording", None);
             true
         }
-        Err(message) => {
-            emit_state(deps, "error", Some(message));
+        Err(error) => {
+            log::error!("global dictation: mic start failed: {error}");
+            emit_error(deps, &error);
             emit_state(deps, "idle", None);
             false
         }
@@ -239,7 +247,10 @@ fn start_capture(deps: &mut Deps) -> bool {
 }
 
 /// `None` when the capture is too short or silent to be worth transcribing.
-fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedText, String>> {
+fn stop_and_transcribe(
+    deps: &mut Deps,
+    held_ms: u64,
+) -> Option<Result<DictatedText, DictationError>> {
     let samples = deps.recorder.stop();
     if !should_transcribe(held_ms, &samples) {
         return None;
@@ -254,9 +265,6 @@ fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedT
     };
     Some((deps.transcribe)(&samples, &on_wait))
 }
-
-const WAITED_REASON: &str =
-    "waited for the transcriber, not pasting into a window that may have changed";
 
 /// When one push-to-talk happened, for its timing line.
 struct CycleTiming {
@@ -308,11 +316,20 @@ fn deliver_text(
                 pending,
             })
         }
-        Ok(Delivery::CopiedOnly { .. }) if dictated.waited => (deps.notify)(WAITED_REASON),
-        Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),
-        Err(message) => emit_state(deps, "error", Some(message)),
+        Ok(Delivery::CopiedOnly { .. }) if dictated.waited => {
+            notify_copied(deps, &CopyReason::WindowMayHaveChanged)
+        }
+        Ok(Delivery::CopiedOnly { reason }) => notify_copied(deps, &reason),
+        Err(error) => {
+            log::error!("global dictation: delivery failed: {error}");
+            emit_error(deps, &error)
+        }
     }
     None
+}
+
+fn notify_copied(deps: &Deps, reason: &CopyReason) {
+    (deps.notify)(&reason.message(&deps.language));
 }
 
 #[cfg(test)]
@@ -333,10 +350,10 @@ mod tests {
     }
 
     impl Recorder for FakeRecorder {
-        fn start(&mut self) -> Result<(), String> {
+        fn start(&mut self) -> Result<(), DictationError> {
             let n = self.starts.fetch_add(1, Ordering::SeqCst);
             if self.fail_first && n == 0 {
-                return Err("no mic".to_string());
+                return Err(DictationError::NoMicrophone);
             }
             self.open.store(true, Ordering::SeqCst);
             Ok(())
@@ -424,6 +441,7 @@ mod tests {
         let mic_open = Arc::new(AtomicBool::new(false));
         let warmups = Arc::new(Mutex::new(Vec::new()));
         let deps = Deps {
+            language: "pt".to_string(),
             recorder: Box::new(FakeRecorder {
                 starts: starts.clone(),
                 fail_first: fail_first_start,
@@ -448,7 +466,7 @@ mod tests {
                     }
                     on_transcribe();
                     if let Some(message) = transcribe_error {
-                        return Err(message.to_string());
+                        return Err(DictationError::Transcription(message.to_string()));
                     }
                     Ok(DictatedText {
                         text: text.to_string(),
@@ -711,6 +729,7 @@ mod tests {
         assert!(lines[0].starts_with("ERROR"), "{lines:?}");
         assert!(lines[0].contains("outcome=failed"), "{lines:?}");
         assert!(lines[0].contains("held=1000ms"), "{lines:?}");
+        assert!(lines[0].contains("The transcription failed."), "{lines:?}");
     }
 
     #[test]

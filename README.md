@@ -138,6 +138,8 @@ Verified on GNOME 49 (Wayland): the desktop asks once to bind the shortcut and o
 
 The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ctrl+Alt+D because Ubuntu GNOME binds that to show-desktop.
 
+If a recording is being transcribed when you release, the dictation waits for it and the text is only copied, because the focused window may have changed.
+
 If pasting is not possible, the text is copied to the clipboard and a notification says so.
 
 If you deny **Allow remote interaction**, global dictation stays on but only copies the text, and martin asks for the permission again the next time you turn it on or launch the app.

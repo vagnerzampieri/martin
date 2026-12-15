@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod controller;
 #[cfg(target_os = "linux")]
 pub mod desktop_entry;
+pub mod error;
 pub mod hotkey;
 pub mod launch;
 pub mod mic;

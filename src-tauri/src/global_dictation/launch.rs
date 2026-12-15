@@ -4,14 +4,20 @@
 use tauri::Manager;
 
 use super::controller::{self, GlobalDictationStatus, Trigger};
+use super::error::DictationError;
 use super::service::{DictatedText, ModelHooks, ModelWait};
+use crate::transcribe::cpu::check_cpu_support;
 use crate::{postprocess, AppState};
 
 pub async fn enable(
     app: tauri::AppHandle,
     language: String,
     trigger: Trigger,
-) -> Result<GlobalDictationStatus, String> {
+) -> Result<GlobalDictationStatus, DictationError> {
+    if let Err(e) = check_cpu_support() {
+        log::warn!("global dictation not enabled: {e}");
+        return Err(DictationError::Cpu);
+    }
     let model = ModelHooks {
         warm: {
             let cache = app.state::<AppState>().model.clone();
@@ -45,18 +51,20 @@ pub async fn restore(app: tauri::AppHandle) {
             .ok()
             .flatten()
             .unwrap_or_else(|| "pt".to_string());
-        match enable(app.clone(), language, Trigger::Startup).await {
+        match enable(app.clone(), language.clone(), Trigger::Startup).await {
             Ok(status) if status.enabled => {
                 if let Some(warning) = status.error {
-                    log::warn!("global dictation restore: {warning}");
                     controller::notify(&app, &warning);
                 }
                 return;
             }
             Ok(status) => last_error = status.error,
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                log::warn!("global dictation restore: {e}");
+                last_error = Some(e.message(&language));
+            }
         }
-        log::warn!("global dictation restore attempt failed: {last_error:?}");
+        log::warn!("global dictation restore attempt failed");
     }
     if let Some(reason) = last_error {
         controller::notify(&app, &reason);
@@ -68,7 +76,7 @@ fn transcribe(
     samples: &[f32],
     language: &str,
     on_wait: &dyn Fn(ModelWait),
-) -> Result<DictatedText, String> {
+) -> Result<DictatedText, DictationError> {
     use std::panic::AssertUnwindSafe;
 
     let state = app.state::<AppState>();
@@ -86,8 +94,12 @@ fn transcribe(
     }));
     drop(taken.loan);
     let text = match result {
-        Ok(text) => postprocess::normalize(&text?),
-        Err(_panic) => return Err("Transcription worker panicked".to_string()),
+        Ok(text) => postprocess::normalize(&text.map_err(DictationError::Transcription)?),
+        Err(_panic) => {
+            return Err(DictationError::Transcription(
+                "transcription panicked".to_string(),
+            ))
+        }
     };
     Ok(DictatedText {
         text,

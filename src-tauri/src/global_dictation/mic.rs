@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use cpal::Stream;
 
+use super::error::DictationError;
 use crate::audio::mic_input::{MicInput, MicSamples};
 use crate::dictation::convert_to_mono_16k;
 
@@ -19,7 +20,7 @@ pub struct MicCapture {
 unsafe impl Send for MicCapture {}
 
 impl MicCapture {
-    pub fn start() -> Result<Self, String> {
+    pub fn start() -> Result<Self, DictationError> {
         let input = MicInput::open_default()?;
         let samples = SharedSamples::default();
         let sink = samples.clone();
