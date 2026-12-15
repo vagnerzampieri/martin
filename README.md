@@ -274,7 +274,7 @@ src/
 ├── lib/
 │   ├── i18n.js         # Locale detection + translations (pt/en)
 │   ├── format.js       # Shared date/duration formatting
-│   ├── appBusy.js      # Cross-tab "app busy" store (dictation finalize)
+│   ├── dictationSession.js # Cross-tab dictation state + Tauri listeners (survives navigation)
 │   ├── finalizeProgress.js # Cross-tab store + Tauri listeners for pending-file finalize
 │   ├── recordingState.js   # Cross-tab recording state (survives navigation between tabs)
 │   ├── Recorder.svelte # Recording controls + pending recordings list

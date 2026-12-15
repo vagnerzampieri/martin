@@ -6,10 +6,18 @@
     import { t, locale } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
     import { finalizeProgress, beginFinalize } from "./finalizeProgress.js";
+    import { dictation } from "./dictationSession.js";
     import { recordingState, beginRecord, endRecord } from "./recordingState.js";
     import { livePreview, emptyPreview, endRun } from "./livePreview.js";
     import LivePreview from "./LivePreview.svelte";
 
+    // The backend runs one job at a time and cannot stop a dictation while
+    // another job runs.
+    let transcribeBlocked = $derived.by(() => {
+        if ($finalizeProgress.phase !== "idle") return t("transcribeBusy");
+        if ($dictation.phase !== "idle") return t("transcribeDictating");
+        return "";
+    });
     let processing = $state(false);
     let importing = $state(false);
     let error = $state("");
@@ -256,9 +264,9 @@
                             <button
                                 class="btn-transcribe"
                                 onclick={() => transcribePending(pending.id)}
-                                disabled={$finalizeProgress.phase !== "idle"}
-                                aria-disabled={$finalizeProgress.phase !== "idle"}
-                                title={$finalizeProgress.phase !== "idle" ? t("transcribeBusy") : ""}
+                                disabled={transcribeBlocked !== ""}
+                                aria-disabled={transcribeBlocked !== ""}
+                                title={transcribeBlocked}
                             >
                                 {t("transcribe")}
                             </button>

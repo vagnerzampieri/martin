@@ -9,7 +9,7 @@
     import { logError } from "../lib/log.js";
     import { onMount } from "svelte";
     import ModelDownload from "../lib/ModelDownload.svelte";
-    import { appBusy } from "../lib/appBusy.js";
+    import { dictation, isFinalizing } from "../lib/dictationSession.js";
     import FinalizeBanner from "../lib/FinalizeBanner.svelte";
     import { initFinalizeListeners } from "../lib/finalizeProgress.js";
     import { recordingState } from "../lib/recordingState.js";
@@ -18,6 +18,7 @@
     import PromptTemplates from "../lib/PromptTemplates.svelte";
 
     let currentView = $state("recorder");
+    let recordLocked = $derived(isFinalizing($dictation.phase));
     let showGlossary = $state(false);
     let showAiSettings = $state(false);
     let showPromptTemplates = $state(false);
@@ -128,17 +129,15 @@
         <nav>
             <button
                 class:active={currentView === "recorder"}
-                onclick={() => ($appBusy ? null : showRecorder())}
-                aria-disabled={$appBusy}
-                title={$appBusy ? t("navLockedTooltip") : ""}
+                onclick={() => (recordLocked ? null : showRecorder())}
+                aria-disabled={recordLocked}
+                title={recordLocked ? t("navLockedTooltip") : ""}
             >
                 {t("record")}
             </button>
             <button
                 class:active={currentView === "dictation"}
-                onclick={() => ($appBusy ? null : showDictation())}
-                aria-disabled={$appBusy}
-                title={$appBusy ? t("navLockedTooltip") : ""}
+                onclick={showDictation}
             >
                 {t("dictation")}
             </button>
@@ -163,7 +162,7 @@
     {#if currentView === "recorder"}
         <Recorder />
     {:else if currentView === "dictation"}
-        <Dictation onTranscribed={(/** @type {object} */ t) => showTranscription(t)} />
+        <Dictation />
     {:else if currentView === "history"}
         <History onSelect={showTranscription} initialQuery={searchQuery} />
     {:else if currentView === "view" && selectedTranscription}
