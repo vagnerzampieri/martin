@@ -122,6 +122,8 @@ pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
             Action::Ignore => {}
         }
     }
+    // Before the restore, which can wait: an off switch closes the mic now.
+    deps.recorder.stop();
     finish_restore(&mut deps, &mut restore);
 }
 
@@ -817,6 +819,32 @@ mod tests {
         h.clock.fetch_add(RESTORE_DELAY_MS, Ordering::SeqCst);
         h.finish();
         assert_eq!(h.clipboard.content(), Some("user copy".to_string()));
+    }
+
+    #[test]
+    fn turning_it_off_while_recording_closes_the_mic_before_the_restore_wait() {
+        let mic: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let open_during_wait = Arc::new(Mutex::new(Vec::new()));
+        let (mic_slot, seen) = (mic.clone(), open_during_wait.clone());
+        let mut h = harness(Setup {
+            on_wait: Box::new(move |_| {
+                let open = mic_slot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .load(Ordering::SeqCst);
+                seen.lock().unwrap().push(open);
+            }),
+            ..Default::default()
+        });
+        *mic.lock().unwrap() = Some(h.mic_open.clone());
+        h.press_hold_release(1000);
+        h.wait_for_states(3);
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(4);
+        h.finish();
+        assert_eq!(*open_during_wait.lock().unwrap(), [false]);
     }
 
     #[test]

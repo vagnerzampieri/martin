@@ -14,10 +14,6 @@ pub async fn enable(
     language: String,
     trigger: Trigger,
 ) -> Result<GlobalDictationStatus, DictationError> {
-    if let Err(e) = check_cpu_support() {
-        log::warn!("global dictation not enabled: {e}");
-        return Err(DictationError::Cpu);
-    }
     let model = ModelHooks {
         warm: {
             let cache = app.state::<AppState>().model.clone();
@@ -65,6 +61,9 @@ pub async fn restore(app: tauri::AppHandle) {
             }
         }
         log::warn!("global dictation restore attempt failed");
+        if check_cpu_support().is_err() {
+            break;
+        }
     }
     if let Some(reason) = last_error {
         controller::notify(&app, &reason);

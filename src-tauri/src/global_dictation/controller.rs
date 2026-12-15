@@ -13,6 +13,7 @@ use super::paste_key::{self, EnigoPasteKey, PasteBackend};
 use super::service::{self, Deps, MicRecorder, ModelHooks};
 use super::{StatePayload, STATE_EVENT, STATUS_EVENT};
 use crate::db::store::Store;
+use crate::transcribe::cpu::check_cpu_support;
 use crate::AppState;
 
 pub const ENABLED_KEY: &str = "global_dictation.enabled";
@@ -240,6 +241,7 @@ async fn start(
     language: &str,
     model: ModelHooks,
 ) -> Result<GlobalDictationHandle, DictationError> {
+    check_cpu_support().map_err(|_| DictationError::Cpu)?;
     let clipboard = ArboardClipboard::new().map_err(DictationError::ClipboardUnavailable)?;
     let backend = hotkey::choose_hotkey_backend(std::env::consts::OS, wayland_display().as_deref());
     let (tx, rx) = channel();
