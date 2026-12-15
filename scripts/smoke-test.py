@@ -37,18 +37,32 @@ def data_dir():
 
 
 def find_button(image):
-    """Centre of the button-coloured area as fractions of the image, or None."""
+    """Centre of the largest button-coloured area as fractions of the image, or None.
+
+    Only the largest one: other things on the screen, such as icons in the
+    macOS Dock, can have the same colour.
+    """
     pixels = image.convert("RGB")
     width, height = pixels.size
     data = pixels.tobytes()
-    xs, ys = [], []
-    for i in range(0, len(data), 3):
-        if all(abs(data[i + c] - BUTTON_COLOR[c]) <= COLOR_TOLERANCE for c in range(3)):
-            xs.append((i // 3) % width)
-            ys.append((i // 3) // width)
-    if len(xs) < MIN_BUTTON_PIXELS:
+    matching = {
+        (i // 3 % width, i // 3 // width)
+        for i in range(0, len(data), 3)
+        if all(abs(data[i + c] - BUTTON_COLOR[c]) <= COLOR_TOLERANCE for c in range(3))
+    }
+    largest = []
+    while matching:
+        area = [matching.pop()]
+        for x, y in area:
+            for neighbour in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if neighbour in matching:
+                    matching.remove(neighbour)
+                    area.append(neighbour)
+        largest = max(largest, area, key=len)
+    if len(largest) < MIN_BUTTON_PIXELS:
         return None
-    return sorted(xs)[len(xs) // 2] / width, sorted(ys)[len(ys) // 2] / height
+    xs, ys = zip(*largest)
+    return (min(xs) + max(xs)) / 2 / width, (min(ys) + max(ys)) / 2 / height
 
 
 def wait_for(what, check, seconds, app):
