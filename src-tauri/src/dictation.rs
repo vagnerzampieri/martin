@@ -62,7 +62,6 @@ pub struct DictationSession {
     worker: Option<JoinHandle<()>>,
     level_worker: Option<JoinHandle<()>>,
     wav_writer: Option<AudioWavWriter>,
-    audio_path: Option<PathBuf>,
 }
 
 /// What the microphone callback writes to.
@@ -111,7 +110,6 @@ impl DictationSession {
             worker: None,
             level_worker: None,
             wav_writer: None,
-            audio_path: None,
         }
     }
 
@@ -139,7 +137,6 @@ impl DictationSession {
             writer: writer.writer_handle(),
         };
         self.wav_writer = Some(writer);
-        self.audio_path = Some(audio_path);
 
         let stream = mic.start(
             move |samples| sinks.write(samples),
@@ -216,11 +213,6 @@ impl DictationSession {
                 log::error!("dictation: failed to finalize WAV: {}", e);
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn audio_path(&self) -> Option<PathBuf> {
-        self.audio_path.clone()
     }
 
     /// Take ownership of the audio captured since the last rollover.

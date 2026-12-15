@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::audio::activity::SpeakerActivity;
+use crate::dictation_audio;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -444,9 +445,9 @@ struct CompletePayload {
 }
 
 /// Saves the transcription, and only once it is safely stored releases the
-/// source recording. On failure the WAV and its pending row stay, so the
-/// user can transcribe it again, and the final text is still written on
-/// its own: in-app dictation has no audio left to retry from.
+/// source audio. On failure the WAV stays, with its pending row if it has
+/// one, so the user can transcribe it again. The final text is still written
+/// on its own: the app cannot transcribe a dictation's WAV again.
 fn save_completion(
     store: &Store,
     job: &TranscriptionJob,
@@ -471,17 +472,19 @@ fn save_completion(
         return Err(e);
     }
 
-    if let JobKind::PendingFile {
-        wav_path,
-        pending_id,
-        ..
-    } = &job.kind
-    {
-        if let Err(e) = std::fs::remove_file(wav_path) {
-            log::warn!("finish_job: failed to remove WAV {:?}: {}", wav_path, e);
-        }
-        if let Err(e) = store.delete_pending(*pending_id) {
-            log::warn!("finish_job: failed to delete pending {}: {}", pending_id, e);
+    match &job.kind {
+        JobKind::Dictation => dictation_audio::discard(store, job.id),
+        JobKind::PendingFile {
+            wav_path,
+            pending_id,
+            ..
+        } => {
+            if let Err(e) = std::fs::remove_file(wav_path) {
+                log::warn!("finish_job: failed to remove WAV {:?}: {}", wav_path, e);
+            }
+            if let Err(e) = store.delete_pending(*pending_id) {
+                log::warn!("finish_job: failed to delete pending {}: {}", pending_id, e);
+            }
         }
     }
     Ok(())
@@ -531,7 +534,7 @@ pub fn finish_job(
                 // any, is removed. For pending-file kind we leave BOTH the
                 // WAV and the pending_recordings row untouched so the user
                 // can simply click Transcrever again.
-                let _ = s.delete(id);
+                let _ = dictation_audio::delete_transcription(&s, id);
             }
             let _ = app_handle.emit("transcription://cancelled", CancelledPayload { id });
             false
@@ -817,6 +820,45 @@ mod tests {
 
         assert_eq!(store.get(id).unwrap().text, "Olá.");
         assert!(store.list_segments(id).unwrap().is_empty());
+    }
+
+    fn dictation_with_audio(store: &Store, dir: &std::path::Path) -> (TranscriptionJob, PathBuf) {
+        let wav = dir.join("dictation_1.wav");
+        std::fs::write(&wav, b"audio").unwrap();
+        let id = store.insert_partial("Ditado", "pt").unwrap();
+        store.set_audio_path(id, &wav.to_string_lossy()).unwrap();
+        (TranscriptionJob::new(id, JobKind::Dictation), wav)
+    }
+
+    #[test]
+    fn a_saved_dictation_no_longer_needs_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(&dir.path().join("martin.db")).unwrap();
+        let (job, wav) = dictation_with_audio(&store, dir.path());
+
+        save_completion(&store, &job, &completion()).unwrap();
+
+        assert!(!wav.exists());
+        assert_eq!(store.get(job.id).unwrap().audio_path, None);
+    }
+
+    #[test]
+    fn a_dictation_that_could_not_be_saved_keeps_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("martin.db");
+        let store = Store::new(&db).unwrap();
+        let (job, wav) = dictation_with_audio(&store, dir.path());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON transcriptions
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+
+        assert!(save_completion(&store, &job, &completion()).is_err());
+
+        assert!(wav.exists());
     }
 
     #[test]

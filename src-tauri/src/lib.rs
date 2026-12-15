@@ -2,6 +2,7 @@ mod audio;
 mod auto_title;
 mod db;
 mod dictation;
+mod dictation_audio;
 mod global_dictation;
 mod live_preview;
 mod llm;
@@ -25,6 +26,7 @@ use global_dictation::launch;
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{ChatMessage, PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
 use dictation::DictationSession;
+use dictation_audio::UnclaimedAudio;
 use live_preview::pipeline::{PassResult, PipelineConfig, PreviewEvent};
 use live_preview::system_tail::SystemTail;
 use live_preview::LivePreview;
@@ -380,7 +382,7 @@ fn write_export(path: &Path, contents: &str, overwrite: bool) -> Result<(), Stri
 #[tauri::command]
 fn delete_transcription(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.delete(id)
+    dictation_audio::delete_transcription(&store, id)
 }
 
 #[tauri::command]
@@ -823,12 +825,15 @@ async fn start_dictation(
         .await
         .map_err(|e| format!("Model check failed: {}", e))??;
 
-    let mut session = DictationSession::new();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("System clock error: {}", e))?
         .as_millis();
-    let audio_path = state.data_dir.join(format!("dictation_{}.wav", timestamp));
+    let audio_path = dictation_audio::path_for(&state.data_dir, timestamp);
+    // Before the session, so on an early return the session closes the file
+    // first and the file is then deleted.
+    let unclaimed_audio = UnclaimedAudio::new(audio_path.clone());
+    let mut session = DictationSession::new();
     session.start(audio_path)?;
 
     let buffer = session.buffer();
@@ -863,9 +868,7 @@ async fn start_dictation(
     let partial_id = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let id = store.insert_partial(&title, &language)?;
-        if let Some(path) = session.audio_path() {
-            let _ = store.set_audio_path(id, &path.to_string_lossy());
-        }
+        unclaimed_audio.claim(&store, id)?;
         id
     };
     let app_for_loop = app_handle.clone();
@@ -1009,6 +1012,7 @@ async fn stop_dictation(
             let store = state.store.lock().map_err(|e| e.to_string())?;
             store.update_text(id, &final_text, duration_secs)?;
             store.mark_complete(id)?;
+            dictation_audio::discard(&store, id);
             store.get(id)?
         };
 
@@ -1196,6 +1200,15 @@ pub fn run() {
                 .expect("Failed to sweep empty partials on startup");
             if swept > 0 {
                 log::info!("startup: swept {} empty partial transcription(s)", swept);
+            }
+
+            match dictation_audio::remove_orphans(&store, &data_dir) {
+                Ok(0) => {}
+                Ok(count) => log::info!(
+                    "startup: deleted {} orphaned dictation audio file(s)",
+                    count
+                ),
+                Err(e) => log::warn!("startup: orphaned dictation audio not checked: {}", e),
             }
 
             let model_cache = std::sync::Arc::new(ModelCache::for_data_dir(data_dir.clone()));

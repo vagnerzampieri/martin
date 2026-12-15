@@ -314,6 +314,29 @@ impl Store {
         Ok(affected)
     }
 
+    pub fn clear_audio_path(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE transcriptions SET audio_path = NULL WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("Failed to clear audio_path: {}", e))?;
+        Ok(())
+    }
+
+    /// The audio files transcriptions still point to.
+    pub fn audio_paths(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT audio_path FROM transcriptions WHERE audio_path IS NOT NULL")
+            .map_err(|e| format!("Failed to prepare query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("Failed to query: {}", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read row: {}", e))
+    }
+
     pub fn list(&self) -> Result<Vec<Transcription>, String> {
         let mut stmt = self
             .conn
