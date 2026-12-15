@@ -159,10 +159,10 @@ fn found(affected: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use crate::test_db::TempDb;
 
-    fn create_temp_store() -> (Store, NamedTempFile) {
-        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    fn create_temp_store() -> (Store, TempDb) {
+        let temp_file = TempDb::new();
         let store = Store::new(temp_file.path()).expect("Failed to create store");
         (store, temp_file)
     }
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn existing_database_gets_the_defaults() {
-        let f = NamedTempFile::new().unwrap();
+        let f = TempDb::new();
         {
             let conn = Connection::open(f.path()).unwrap();
             conn.execute_batch(
