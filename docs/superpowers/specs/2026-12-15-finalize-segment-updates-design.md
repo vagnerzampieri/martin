@@ -35,5 +35,7 @@ window shows; later events are appended. Blank segments emit nothing.
 `src/lib/liveText.js` has the one function both listeners use
 (`finalizeProgress.js`, `Dictation.svelte`).
 
-If the app dies mid-run, up to about 10 seconds of partial text is lost. A
-pending recording keeps its audio until the result is saved.
+The timer is checked when a segment arrives, so if the app dies mid-run the
+partial text misses up to 10 seconds plus the wait for the next segments. A
+pending recording keeps its audio until the result is saved, and the dictated
+text from before the run is already saved.
