@@ -5,6 +5,7 @@
     import { t, locale } from "./i18n.js";
     import { appBusy } from "./appBusy.js";
     import { finalizeProgress } from "./finalizeProgress.js";
+    import { appendLiveText } from "./liveText.js";
     import FinalizingProgress from "./FinalizingProgress.svelte";
     import VuMeter from "./VuMeter.svelte";
     import GlobalDictationToggle from "./GlobalDictationToggle.svelte";
@@ -65,10 +66,7 @@
             }),
             await listen("transcription://text", (event) => {
                 if (!isFinalizing()) return;
-                const incoming = event.payload.text ?? "";
-                if (incoming.length > liveText.length) {
-                    liveText = incoming;
-                }
+                liveText = appendLiveText(liveText, event.payload);
             }),
             await listen("transcription://progress", (event) => {
                 if (!isFinalizing()) return;

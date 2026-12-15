@@ -2,6 +2,7 @@ import { writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logError } from "./log.js";
+import { appendLiveText } from "./liveText.js";
 
 // Global, single-source-of-truth state for the pending-file finalize that
 // the chunked/sequential transcription path produces. The dictation finalize
@@ -39,13 +40,7 @@ export async function initFinalizeListeners() {
     await listen("transcription://text", (event) => {
         finalizeProgress.update((s) => {
             if (s.phase === "idle") return s;
-            const incoming = event.payload?.text ?? "";
-            // Monotonic guard — never replace a longer accumulated text with
-            // a shorter one if events arrive out of order.
-            if (incoming.length > s.liveText.length) {
-                return { ...s, liveText: incoming };
-            }
-            return s;
+            return { ...s, liveText: appendLiveText(s.liveText, event.payload) };
         });
     });
 
