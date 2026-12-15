@@ -24,13 +24,13 @@ Not goals: system audio on Windows and macOS (#15, #16), paid code signing, upda
 
 **`release.yml`** runs on a `v*` tag, by hand, and on pull requests that change how installers are made. Only a tag creates a release, always as a draft: publishing stays a person's decision.
 
-- The tag must match the version in `tauri.conf.json`, `package.json` and `Cargo.toml`, checked before anything is built.
+- The tag must match the version in `tauri.conf.json`, `package.json`, `Cargo.toml` and `Cargo.lock`, and have its release notes, checked before anything is built.
 - Linux builds on Ubuntu 22.04 with `scripts/build-release.sh`, so the packages open on 22.04 and later and keep the portable whisper.cpp check.
 - Windows makes an NSIS installer. The C++ runtime is linked into the program, and the build fails if it still needs the Visual C++ Redistributable.
-- macOS makes a `.dmg` for Apple Silicon, signed ad hoc: without any signature, macOS refuses to open a downloaded program on those Macs. `Info.plist` has the microphone message, without which macOS closes a program that asks for the microphone.
+- macOS makes a `.dmg` for Apple Silicon, signed ad hoc: without any signature, macOS refuses to open a downloaded program on those Macs. `Info.plist` has the microphone message, without which macOS closes a program that asks for the microphone. It needs macOS 13.3: whisper.cpp uses a matrix function that Apple added in that version.
 
 **`scripts/smoke-test.py`** runs on a clean machine with the installer from the build. It opens martin, closes it, adds a recording (an 11 s public clip) to the pending list, opens martin again, finds the Transcribe button by its colour, clicks it and waits for the text in the database. One script covers the three systems and tests the same program that people download; WebDriver would need a special build on macOS. It saves screenshots, and refuses to run where martin already has data.
 
 ## What this does not prove
 
-Runners have no microphone and no user: recording, the permission windows, global dictation and pasting still need a person on each system. The release notes call the Windows and macOS packages experimental (`docs/release-platform-notes.md`).
+The `.rpm` is built but not opened, because GitHub has no Fedora runner. Runners have no microphone and no user: recording, the permission windows, global dictation and pasting still need a person on each system. The release notes call the Windows and macOS packages experimental (`docs/release-platform-notes.md`).

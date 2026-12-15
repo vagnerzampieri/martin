@@ -12,6 +12,7 @@ on:
       - .github/workflows/release.yml
       - scripts/build-release.sh
       - scripts/check-portable-whisper.sh
+      - scripts/check-release-version.sh
       - scripts/smoke-test.py
       - src-tauri/.cargo/config.toml
       - src-tauri/Info.plist
@@ -57,6 +58,12 @@ jobs:
       - uses: ./.github/actions/setup
       - run: ${{ matrix.build }}
         shell: bash
+      - if: runner.os == 'Windows'
+        name: Check that whisper.cpp is not tied to this CPU
+        shell: bash
+        run: |
+          build_dir=$(find src-tauri/target/release/build -path '*/whisper-rs-sys*/out/build' -type d | head -n 1)
+          scripts/check-portable-whisper.sh "$build_dir"
       - if: runner.os == 'Windows'
         name: Check that no Visual C++ Redistributable is needed
         shell: bash
@@ -131,8 +138,14 @@ jobs:
           # martin transcribes in the system's language, and the clip is in English.
           sudo locale-gen en_US.UTF-8
           export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
-            python scripts/smoke-test.py "$(command -v martin)" smoke-input/ggml-small.bin smoke-input/jfk.wav screenshots
+          try() {
+            xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
+              python scripts/smoke-test.py "$1" smoke-input/ggml-small.bin smoke-input/jfk.wav "screenshots/$2"
+          }
+          try "$(command -v martin)" deb
+          chmod +x installers/appimage/*.AppImage
+          export XDG_DATA_HOME="$RUNNER_TEMP/appimage-data" APPIMAGE_EXTRACT_AND_RUN=1
+          try "$(realpath installers/appimage/*.AppImage)" appimage
       - if: runner.os == 'Windows'
         run: |
           installer=$(cygpath -w installers/nsis/*.exe)
@@ -171,7 +184,16 @@ jobs:
           path: installers
       - name: Create the draft
         run: |
-          notes="docs/release-notes-$GITHUB_REF_NAME.md"
-          { if [ -f "$notes" ]; then cat "$notes"; echo; fi; cat docs/release-platform-notes.md; } > notes.md
-          find installers -type f -print0 | xargs -0 gh release create "$GITHUB_REF_NAME" \
-            --draft --verify-tag --title "martin $GITHUB_REF_NAME" --notes-file notes.md
+          # With two drafts for one tag, the wrong one could be published.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME already has a release or a draft; delete it before running this again"
+            exit 1
+          fi
+          { cat "docs/release-notes-$GITHUB_REF_NAME.md"; echo; cat docs/release-platform-notes.md; } > notes.md
+          mapfile -t files < <(find installers -type f)
+          if ! gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --draft --verify-tag --title "martin $GITHUB_REF_NAME" --notes-file notes.md; then
+            # Do not leave a draft with part of the installers.
+            gh release delete "$GITHUB_REF_NAME" --yes || true
+            exit 1
+          fi

@@ -9,12 +9,13 @@ Usage: smoke-test.py APP MODEL CLIP SCREENSHOT_DIR
 
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 import wave
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 IDENTIFIER = "com.nuuvem.martin"
@@ -74,8 +75,17 @@ def query(db, sql, *params):
         raise
 
 
+def start(app_path):
+    # An AppImage runs martin as a child process, so the group is stopped.
+    return subprocess.Popen([app_path], start_new_session=True)
+
+
 def stop(app):
-    app.terminate()
+    if sys.platform == "win32":
+        app.terminate()
+    else:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(app.pid, signal.SIGTERM)
     try:
         app.wait(20)
     except subprocess.TimeoutExpired:
@@ -99,7 +109,7 @@ def main(app_path, model, clip, screenshots):
     def screenshot(name):
         ImageGrab.grab().save(screenshots / f"{name}.png")
 
-    app = subprocess.Popen([app_path])
+    app = start(app_path)
     try:
         wait_for(
             "the database",
@@ -123,7 +133,7 @@ def main(app_path, model, clip, screenshots):
         duration,
     )
 
-    app = subprocess.Popen([app_path])
+    app = start(app_path)
     try:
         try:
             x, y = wait_for("the Transcribe button", lambda: find_button(ImageGrab.grab()), 60, app)
