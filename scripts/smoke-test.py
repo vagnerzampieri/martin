@@ -23,7 +23,8 @@ IDENTIFIER = "com.nuuvem.martin"
 # --success (src/styles/global.css).
 BUTTON_COLOR = (0x4A, 0xDE, 0x80)
 COLOR_TOLERANCE = 40
-MIN_BUTTON_PIXELS = 300
+# The button has about 2800; the green of an icon in the macOS Dock, under 400.
+MIN_BUTTON_PIXELS = 1500
 EXPECTED_WORD = "country"
 
 
@@ -39,8 +40,8 @@ def data_dir():
 def find_button(image):
     """Centre of the Transcribe button as fractions of the image, or None.
 
-    It is the largest area of its colour and much wider than tall. Icons in the
-    macOS Dock can have the same colour, but they are square.
+    Each connected area counts by itself: several small green icons must not
+    add up to a button.
     """
     pixels = image.convert("RGB")
     width, height = pixels.size
@@ -62,8 +63,6 @@ def find_button(image):
     if len(largest) < MIN_BUTTON_PIXELS:
         return None
     xs, ys = zip(*largest)
-    if max(xs) - min(xs) < 2 * (max(ys) - min(ys)):
-        return None
     return (min(xs) + max(xs)) / 2 / width, (min(ys) + max(ys)) / 2 / height
 
 
