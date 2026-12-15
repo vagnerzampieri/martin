@@ -368,24 +368,6 @@ fn write_setting(store: &Arc<Mutex<Store>>, key: &str, value: &str) -> Result<()
         .set_setting(key, value)
 }
 
-/// Retries `attempt` until it yields a value, sleeping between tries, and
-/// gives up after `max_attempts`.
-pub fn poll_until<T>(
-    max_attempts: u32,
-    mut attempt: impl FnMut() -> Result<Option<T>, String>,
-    sleep: impl Fn(),
-) -> Result<T, String> {
-    for tries in 1..=max_attempts {
-        if let Some(value) = attempt()? {
-            return Ok(value);
-        }
-        if tries < max_attempts {
-            sleep();
-        }
-    }
-    Err("Timed out waiting for the transcriber".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,52 +388,6 @@ mod tests {
         assert_eq!(disabled.backend, None);
         assert_eq!(disabled.shortcut, "Ctrl+Alt+Space");
         assert_eq!(disabled.error.as_deref(), Some("denied"));
-    }
-
-    #[test]
-    fn poll_until_returns_value_once_available() {
-        let mut calls = 0;
-        let sleeps = std::cell::Cell::new(0);
-        let value = poll_until(
-            5,
-            || {
-                calls += 1;
-                Ok((calls == 3).then_some("transcriber"))
-            },
-            || sleeps.set(sleeps.get() + 1),
-        );
-        assert_eq!(value, Ok("transcriber"));
-        assert_eq!(sleeps.get(), 2);
-    }
-
-    #[test]
-    fn poll_until_gives_up_after_max_attempts() {
-        let mut calls = 0;
-        let value: Result<(), String> = poll_until(
-            4,
-            || {
-                calls += 1;
-                Ok(None)
-            },
-            || {},
-        );
-        assert!(value.is_err());
-        assert_eq!(calls, 4);
-    }
-
-    #[test]
-    fn poll_until_stops_on_error() {
-        let mut calls = 0;
-        let value: Result<(), String> = poll_until(
-            4,
-            || {
-                calls += 1;
-                Err("model missing".to_string())
-            },
-            || {},
-        );
-        assert_eq!(value, Err("model missing".to_string()));
-        assert_eq!(calls, 1);
     }
 
     #[test]
