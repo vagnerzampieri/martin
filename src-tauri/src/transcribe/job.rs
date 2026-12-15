@@ -78,10 +78,41 @@ pub struct Completion {
     pub segments: Vec<Segment>,
 }
 
+/// What one segment added to the text, separator included. The first piece
+/// of a run also carries the text from before it.
+#[derive(Debug, PartialEq, Eq)]
+struct TextPiece {
+    text: String,
+    first: bool,
+}
+
+/// How often the partial text is saved during a run. Each save writes and
+/// indexes the whole text, so it must not follow the segments.
+const PERSIST_INTERVAL: Duration = Duration::from_secs(10);
+
+struct PersistTimer {
+    last: Instant,
+}
+
+impl PersistTimer {
+    fn new(now: Instant) -> Self {
+        Self { last: now }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now.duration_since(self.last) >= PERSIST_INTERVAL;
+        if due {
+            self.last = now;
+        }
+        due
+    }
+}
+
 /// Text and timed segments gathered from whisper during one finalize run.
 #[derive(Default)]
 struct Accumulator {
     text: String,
+    started: bool,
     segments: Vec<Segment>,
 }
 
@@ -89,17 +120,20 @@ impl Accumulator {
     fn new(prefix: String) -> Self {
         Self {
             text: prefix,
+            started: false,
             segments: Vec::new(),
         }
     }
 
-    /// Appends a whisper segment and returns the raw text so far, or `None`
-    /// when the segment is blank.
-    fn add(&mut self, seg: Segment) -> Option<&str> {
+    /// Appends a whisper segment and returns the raw piece it added, or
+    /// `None` when the segment is blank.
+    fn add(&mut self, seg: Segment) -> Option<TextPiece> {
         let trimmed = seg.text.trim();
         if trimmed.is_empty() {
             return None;
         }
+        let first = !std::mem::replace(&mut self.started, true);
+        let piece_start = if first { 0 } else { self.text.len() };
         // A trailing separator from the prefix (e.g. "\n\n" for a paragraph
         // break) already splits the words.
         if !self.text.is_empty() && !self.text.ends_with(char::is_whitespace) {
@@ -107,7 +141,10 @@ impl Accumulator {
         }
         self.text.push_str(trimmed);
         self.push_segment(seg);
-        Some(&self.text)
+        Some(TextPiece {
+            text: self.text[piece_start..].to_string(),
+            first,
+        })
     }
 
     /// Keeps the segment with the same cleanup the final text gets,
@@ -155,7 +192,10 @@ struct ProgressPayload {
 #[derive(Clone, Serialize)]
 struct TextPayload {
     id: i64,
+    /// Only what the segment added, so events do not grow with the
+    /// transcript. `first` says to replace what is shown.
     text: String,
+    first: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -173,8 +213,7 @@ struct CancelledPayload {
 /// `transcription://*` events. Returns the outcome so the orchestrator
 /// can choose the terminal action (mark_complete, delete, leave partial).
 ///
-/// Persistence is debounced: SQLite writes happen at most every
-/// `PERSIST_DEBOUNCE_MS` to avoid fsync storms during fast segment cadence.
+/// The partial text is saved at most every `PERSIST_INTERVAL`.
 /// The Tauri text event is emitted on every segment for live UI feedback.
 /// `finish_job`'s Complete arm performs the final authoritative write, so
 /// no data is lost if the last debounced write was skipped.
@@ -189,7 +228,6 @@ pub fn run_finalize_dictation(
     store: Arc<Mutex<Store>>,
     app_handle: AppHandle,
 ) -> FinalizeOutcome {
-    const PERSIST_DEBOUNCE_MS: u64 = 1000;
     // Whisper trips on very short clips (<~1s of mono 16kHz audio is
     // 16000 samples). Below this we skip the inference pass entirely
     // and use the live-loop's prefix as the final text.
@@ -229,8 +267,7 @@ pub fn run_finalize_dictation(
     let acc_for_callback = accumulated.clone();
     let store_for_callback = store.clone();
     let app_for_callback = app_handle.clone();
-    let last_persist = Arc::new(Mutex::new(Instant::now()));
-    let last_persist_for_callback = last_persist.clone();
+    let mut persist_timer = PersistTimer::new(Instant::now());
 
     let on_progress = {
         let app = app_handle.clone();
@@ -246,40 +283,30 @@ pub fn run_finalize_dictation(
     let on_segment = move |seg: Segment| {
         // A poisoned lock means an earlier callback panicked. Skip the
         // segment rather than propagate a panic into whisper's thread.
-        let new_text = match acc_for_callback.lock() {
-            Ok(mut acc) => match acc.add(seg) {
-                Some(text) => text.to_string(),
-                None => return,
-            },
+        let piece = match acc_for_callback.lock() {
+            Ok(mut acc) => {
+                let Some(piece) = acc.add(seg) else { return };
+                if persist_timer.due(Instant::now()) {
+                    if let Ok(s) = store_for_callback.lock() {
+                        let _ = s.update_text(id, &acc.text, duration_secs);
+                    }
+                }
+                piece
+            }
             Err(_) => {
                 log::warn!("finalize id={} accumulator poisoned; segment skipped", id);
                 return;
             }
         };
 
-        // Debounced persistence: write at most once per PERSIST_DEBOUNCE_MS.
-        // The final authoritative write happens in finish_job's Complete arm.
-        let should_persist = match last_persist_for_callback.lock() {
-            Ok(mut last) => {
-                if last.elapsed() >= Duration::from_millis(PERSIST_DEBOUNCE_MS) {
-                    *last = Instant::now();
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(_) => false,
-        };
-
-        if should_persist {
-            if let Ok(s) = store_for_callback.lock() {
-                let _ = s.update_text(id, &new_text, duration_secs);
-            }
-        }
-
-        // Emit on every segment — UI feedback should be immediate even when
-        // SQLite writes are debounced.
-        let _ = app_for_callback.emit("transcription://text", TextPayload { id, text: new_text });
+        let _ = app_for_callback.emit(
+            "transcription://text",
+            TextPayload {
+                id,
+                text: piece.text,
+                first: piece.first,
+            },
+        );
     };
 
     let abort_flag = cancel_flag.clone();
@@ -580,23 +607,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accumulator_joins_segments_with_a_space() {
-        let mut acc = Accumulator::new(String::new());
-
-        acc.add(timed(0, 900, " Olá"));
-        let text = acc.add(timed(900, 1800, " mundo")).map(str::to_string);
-
-        assert_eq!(text.as_deref(), Some("Olá mundo"));
+    fn piece(text: &str, first: bool) -> Option<TextPiece> {
+        Some(TextPiece {
+            text: text.to_string(),
+            first,
+        })
     }
 
     #[test]
-    fn accumulator_keeps_the_paragraph_break_from_the_prefix() {
+    fn each_segment_adds_only_its_own_piece() {
+        let mut acc = Accumulator::new(String::new());
+
+        assert_eq!(acc.add(timed(0, 900, " Olá")), piece("Olá", true));
+        assert_eq!(acc.add(timed(900, 1800, " mundo")), piece(" mundo", false));
+        assert_eq!(acc.text, "Olá mundo");
+    }
+
+    #[test]
+    fn the_first_piece_carries_the_prefix_and_its_paragraph_break() {
         let mut acc = Accumulator::new("Antes.\n\n".into());
 
-        let text = acc.add(timed(0, 900, " depois")).map(str::to_string);
+        assert_eq!(
+            acc.add(timed(0, 900, " depois")),
+            piece("Antes.\n\ndepois", true)
+        );
+        assert_eq!(acc.add(timed(900, 1800, " fim")), piece(" fim", false));
+    }
 
-        assert_eq!(text.as_deref(), Some("Antes.\n\ndepois"));
+    #[test]
+    fn a_blank_segment_does_not_use_up_the_first_piece() {
+        let mut acc = Accumulator::new("Antes ".into());
+
+        assert_eq!(acc.add(timed(0, 900, "   ")), None);
+        assert_eq!(
+            acc.add(timed(900, 1800, " depois")),
+            piece("Antes depois", true)
+        );
+    }
+
+    #[test]
+    fn the_partial_text_is_saved_at_most_every_ten_seconds() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut timer = PersistTimer::new(start);
+
+        assert!(!timer.due(after(9)));
+        assert!(timer.due(after(10)));
+        assert!(!timer.due(after(19)));
+        assert!(timer.due(after(20)));
     }
 
     #[test]
