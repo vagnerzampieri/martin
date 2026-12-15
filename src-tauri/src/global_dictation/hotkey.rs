@@ -8,15 +8,15 @@ pub enum HotkeyEvent {
     Released,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum HotkeyBackend {
     Portal,
     Plugin,
 }
 
-pub const PORTAL_SHORTCUT_ID: &str = "push-to-talk";
-pub const PORTAL_TRIGGER: &str = "<Control><Alt>space";
-pub const PLUGIN_SHORTCUT: &str = "Ctrl+Alt+Space";
+/// The combination in use. `None` when the user removed it on the desktop;
+/// empty when the desktop does not say which one it is.
+pub type InUse = Option<String>;
 
 pub fn choose_hotkey_backend(os: &str, wayland_display: Option<&str>) -> HotkeyBackend {
     match wayland_display {
@@ -25,9 +25,13 @@ pub fn choose_hotkey_backend(os: &str, wayland_display: Option<&str>) -> HotkeyB
     }
 }
 
-pub fn start_plugin(app: &tauri::AppHandle, tx: Sender<HotkeyEvent>) -> Result<(), String> {
+pub fn start_plugin(
+    app: &tauri::AppHandle,
+    shortcut: &str,
+    tx: Sender<HotkeyEvent>,
+) -> Result<(), String> {
     app.global_shortcut()
-        .on_shortcut(PLUGIN_SHORTCUT, move |_app, _shortcut, event| {
+        .on_shortcut(shortcut, move |_app, _shortcut, event| {
             let hotkey_event = match event.state() {
                 ShortcutState::Pressed => HotkeyEvent::Pressed,
                 ShortcutState::Released => HotkeyEvent::Released,
@@ -37,9 +41,9 @@ pub fn start_plugin(app: &tauri::AppHandle, tx: Sender<HotkeyEvent>) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-pub fn stop_plugin(app: &tauri::AppHandle) -> Result<(), String> {
+pub fn stop_plugin(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
     app.global_shortcut()
-        .unregister(PLUGIN_SHORTCUT)
+        .unregister(shortcut)
         .map_err(|e| e.to_string())
 }
 
@@ -67,13 +71,16 @@ mod portal {
     use std::path::PathBuf;
     use std::sync::mpsc::Sender;
 
-    use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
+    use ashpd::desktop::global_shortcuts::{
+        Activated, BindShortcutsOptions, Deactivated, GlobalShortcuts, NewShortcut, Shortcut,
+    };
     use ashpd::desktop::{CreateSessionOptions, Session};
     use futures_util::{stream, StreamExt};
     use tauri::async_runtime::JoinHandle;
 
-    use super::{register_host_app_once, HotkeyEvent, PORTAL_SHORTCUT_ID, PORTAL_TRIGGER};
+    use super::{register_host_app_once, HotkeyEvent, InUse};
     use crate::global_dictation::desktop_entry;
+    use crate::global_dictation::shortcut::{from_trigger_description, Binding};
 
     const APP_ID: &str = "com.nuuvem.martin";
 
@@ -82,11 +89,25 @@ mod portal {
     pub struct PortalHotkey {
         session: Option<Session<GlobalShortcuts>>,
         forwarder: JoinHandle<()>,
+        watcher: JoinHandle<()>,
+    }
+
+    impl PortalHotkey {
+        /// Waits for the desktop to let go of the combination, so another
+        /// session can take it.
+        pub async fn release(mut self) {
+            if let Some(session) = self.session.take() {
+                if let Err(e) = session.close().await {
+                    log::warn!("global dictation: closing the shortcut session failed: {e}");
+                }
+            }
+        }
     }
 
     impl Drop for PortalHotkey {
         fn drop(&mut self) {
             self.forwarder.abort();
+            self.watcher.abort();
             if let Some(session) = self.session.take() {
                 tauri::async_runtime::spawn(async move {
                     let _ = session.close().await;
@@ -116,7 +137,12 @@ mod portal {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn start_portal(tx: Sender<HotkeyEvent>) -> Result<PortalHotkey, String> {
+    /// `on_change` runs when the desktop changes the combination later on.
+    pub async fn start_portal(
+        binding: &Binding,
+        tx: Sender<HotkeyEvent>,
+        on_change: impl Fn(InUse) + Send + 'static,
+    ) -> Result<(PortalHotkey, InUse), String> {
         install_desktop_entry()?;
         register_host_app_once(&HOST_APP_REGISTERED, register_host_app).await?;
 
@@ -125,22 +151,61 @@ mod portal {
             .create_session(CreateSessionOptions::default())
             .await
             .map_err(|e| e.to_string())?;
-        bind(&shortcuts, &session).await?;
+        match listen(shortcuts, &session, binding, tx, on_change).await {
+            Ok((forwarder, watcher, in_use)) => {
+                let hotkey = PortalHotkey {
+                    session: Some(session),
+                    forwarder,
+                    watcher,
+                };
+                Ok((hotkey, in_use))
+            }
+            Err(e) => {
+                let _ = session.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn listen(
+        shortcuts: GlobalShortcuts,
+        session: &Session<GlobalShortcuts>,
+        binding: &Binding,
+        tx: Sender<HotkeyEvent>,
+        on_change: impl Fn(InUse) + Send + 'static,
+    ) -> Result<(JoinHandle<()>, JoinHandle<()>, InUse), String> {
+        let in_use = bind(&shortcuts, session, binding).await?;
 
         let activated = shortcuts
             .receive_activated()
             .await
             .map_err(|e| e.to_string())?
-            .filter_map(|a| async move {
-                (a.shortcut_id() == PORTAL_SHORTCUT_ID).then_some(HotkeyEvent::Pressed)
-            });
+            .filter_map(is_ours(
+                &binding.portal_id,
+                HotkeyEvent::Pressed,
+                |a: &Activated| a.shortcut_id().to_string(),
+            ));
         let deactivated = shortcuts
             .receive_deactivated()
             .await
             .map_err(|e| e.to_string())?
-            .filter_map(|d| async move {
-                (d.shortcut_id() == PORTAL_SHORTCUT_ID).then_some(HotkeyEvent::Released)
-            });
+            .filter_map(is_ours(
+                &binding.portal_id,
+                HotkeyEvent::Released,
+                |d: &Deactivated| d.shortcut_id().to_string(),
+            ));
+        let mut changes = Box::pin(
+            shortcuts
+                .receive_shortcuts_changed()
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        let id = binding.portal_id.clone();
+        let watcher = tauri::async_runtime::spawn(async move {
+            while let Some(change) = changes.next().await {
+                on_change(in_use_in(change.shortcuts(), &id));
+            }
+        });
 
         // Auto-repeat makes the portal emit Activated every ~30 ms while the
         // key is held; the state machine ignores the repeats, so forward all.
@@ -154,25 +219,40 @@ mod portal {
             }
         });
 
-        Ok(PortalHotkey {
-            session: Some(session),
-            forwarder,
-        })
+        Ok((forwarder, watcher, in_use))
+    }
+
+    fn is_ours<S>(
+        id: &str,
+        event: HotkeyEvent,
+        id_of: fn(&S) -> String,
+    ) -> impl FnMut(S) -> std::future::Ready<Option<HotkeyEvent>> {
+        let id = id.to_string();
+        move |signal| std::future::ready((id_of(&signal) == id).then_some(event))
+    }
+
+    fn in_use_in(shortcuts: &[Shortcut], id: &str) -> InUse {
+        shortcuts
+            .iter()
+            .find(|shortcut| shortcut.id() == id)
+            .map(|shortcut| from_trigger_description(shortcut.trigger_description()))
     }
 
     async fn bind(
         shortcuts: &GlobalShortcuts,
         session: &Session<GlobalShortcuts>,
-    ) -> Result<(), String> {
-        let shortcut = NewShortcut::new(PORTAL_SHORTCUT_ID, "Martin: hold to dictate")
-            .preferred_trigger(PORTAL_TRIGGER);
-        shortcuts
+        binding: &Binding,
+    ) -> Result<InUse, String> {
+        let trigger = binding.portal_trigger();
+        let shortcut = NewShortcut::new(&binding.portal_id, "Martin: hold to dictate")
+            .preferred_trigger(trigger.as_str());
+        let bound = shortcuts
             .bind_shortcuts(session, &[shortcut], None, BindShortcutsOptions::default())
             .await
             .map_err(|e| e.to_string())?
             .response()
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(in_use_in(bound.shortcuts(), &binding.portal_id))
     }
 }
 

@@ -1186,6 +1186,18 @@ async fn set_global_dictation(
     status.map_err(|e| e.message(&ui_language))
 }
 
+/// `shortcut` is ignored on Wayland, where the desktop asks for it.
+#[tauri::command]
+async fn change_global_dictation_shortcut(
+    app_handle: tauri::AppHandle,
+    shortcut: String,
+    language: String,
+) -> Result<GlobalDictationStatus, String> {
+    controller::change_shortcut(&app_handle, &language, &shortcut)
+        .await
+        .map_err(|e| e.message(&language))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Capture whisper.cpp / ggml stderr noise. With no `log_backend` /
@@ -1289,6 +1301,7 @@ pub fn run() {
             download_whisper_model,
             get_global_dictation_status,
             set_global_dictation,
+            change_global_dictation_shortcut,
             list_segments,
             write_export_file,
         ])

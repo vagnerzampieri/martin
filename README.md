@@ -63,7 +63,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Silence-aware** — skips whisper passes during silence to save CPU
 - **Continuous auto-save** — the transcript is saved every 5 seconds, so a crash loses only the last few seconds of text
 - **Audio kept only as a safety net** — the raw mic audio is written to `~/.local/share/com.nuuvem.martin/` while you dictate and deleted once the text is saved. If the app crashes or part of the dictation could not be transcribed, the WAV stays until you delete the dictation from the history
-- **Global dictation** — hold Ctrl+Alt+Space in any app, speak, release, and the text is pasted where the cursor is (see [Global dictation](#global-dictation))
+- **Global dictation** — hold Ctrl+Alt+Space (or the shortcut you pick) in any app, speak, release, and the text is pasted where the cursor is (see [Global dictation](#global-dictation))
 
 ### General
 - **Auto-download model** — Whisper model downloads automatically on first use, with progress bar
@@ -157,7 +157,7 @@ The Whisper model (about 470 MB of memory with `small`) loads when you press the
 
 Verified on GNOME 49 (Wayland): the desktop asks once to bind the shortcut and once to **Allow remote interaction**, which martin needs to send the paste key. martin stores a restore token, so later launches do not ask again. KDE, X11 and other desktops are expected to work through the same mechanisms but are not tested yet.
 
-The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ctrl+Alt+D because Ubuntu GNOME binds that to show-desktop.
+Pick another combination with **Change shortcut** / **Trocar atalho**, next to the toggle. On Wayland the desktop opens its own window to choose it: click the pencil, press the new combination, then confirm. On X11, Windows and macOS you press it inside martin, and it needs Ctrl, Alt or Super, or must be a function key. The choice is kept after a restart, and cancelling keeps the one you had.
 
 If a recording is being transcribed when you release, the dictation waits for it and the text is only copied, because the focused window may have changed.
 
