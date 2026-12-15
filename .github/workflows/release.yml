@@ -76,7 +76,7 @@ jobs:
         with:
           name: installers-${{ matrix.name }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           path: |
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/rpm/*.rpm
@@ -164,7 +164,7 @@ jobs:
         with:
           name: screenshots-${{ matrix.os }}
           path: screenshots
-          retention-days: 7
+          retention-days: 1
 
   draft:
     name: Draft release
