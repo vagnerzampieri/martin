@@ -9,7 +9,7 @@ use tauri_plugin_notification::NotificationExt;
 use super::clipboard::{ArboardClipboard, PasteKey};
 use super::hotkey::{self, HotkeyBackend, HotkeyEvent, PLUGIN_SHORTCUT};
 use super::paste_key::{self, EnigoPasteKey, PasteBackend};
-use super::service::{self, Deps, MicRecorder, Transcribe};
+use super::service::{self, Deps, MicRecorder, ModelHooks};
 use super::{StatePayload, STATE_EVENT, STATUS_EVENT};
 use crate::db::store::Store;
 use crate::AppState;
@@ -180,11 +180,11 @@ fn disable_locked(app: &AppHandle, language: &str) -> Result<GlobalDictationStat
 pub async fn enable(
     app: &AppHandle,
     language: &str,
-    transcribe: Transcribe,
+    model: ModelHooks,
     trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
     let _toggle = TOGGLE_LOCK.lock().await;
-    let result = enable_locked(app, language, transcribe, trigger).await;
+    let result = enable_locked(app, language, model, trigger).await;
     emit_status(app);
     result
 }
@@ -192,7 +192,7 @@ pub async fn enable(
 async fn enable_locked(
     app: &AppHandle,
     language: &str,
-    transcribe: Transcribe,
+    model: ModelHooks,
     trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
     if trigger == Trigger::Startup && !restore_wanted(app) {
@@ -201,7 +201,7 @@ async fn enable_locked(
     app.state::<AppState>().global_dictation.stop();
     let store = app.state::<AppState>().store.clone();
     write_setting(&store, LANGUAGE_KEY, language)?;
-    let started = start(app, &store, language, transcribe).await;
+    let started = start(app, &store, language, model).await;
     let state = app.state::<AppState>();
     match started {
         Ok(handle) => {
@@ -229,7 +229,7 @@ async fn start(
     app: &AppHandle,
     store: &Arc<Mutex<Store>>,
     language: &str,
-    transcribe: Transcribe,
+    model: ModelHooks,
 ) -> Result<GlobalDictationHandle, String> {
     let clipboard = ArboardClipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
     let backend = hotkey::choose_hotkey_backend(std::env::consts::OS, wayland_display().as_deref());
@@ -246,7 +246,8 @@ async fn start(
     };
     let deps = Deps {
         recorder: Box::new(MicRecorder::default()),
-        transcribe,
+        warm_model: model.warm,
+        transcribe: model.transcribe,
         clipboard: Box::new(clipboard),
         paste_key,
         emit: emitter(app),

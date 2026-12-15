@@ -132,6 +132,8 @@ Your original file is never modified — martin decodes a private copy and remov
 
 Turn on **Global dictation** / **Ditado global** at the bottom of the Dictation tab. Then, in any app, hold **Ctrl+Alt+Space**, speak, and release: the text is transcribed locally and pasted where the cursor is. Taps shorter than 300 ms and silence paste nothing. Whisper's window is sized to the clip, so a short dictation comes back about three times faster than with the full 30 s window, with accuracy within measurement noise ([benchmark](scripts/audio-ctx-benchmark/README.md)).
 
+The Whisper model (about 470 MB of memory with `small`) loads when you press the shortcut, while you speak, and leaves memory after 5 minutes without any transcription.
+
 Verified on GNOME 49 (Wayland): the desktop asks once to bind the shortcut and once to **Allow remote interaction**, which martin needs to send the paste key. martin stores a restore token, so later launches do not ask again. KDE, X11 and other desktops are expected to work through the same mechanisms but are not tested yet.
 
 The shortcut is currently fixed at Ctrl+Alt+Space. It is not the more obvious Ctrl+Alt+D because Ubuntu GNOME binds that to show-desktop.
