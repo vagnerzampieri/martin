@@ -86,6 +86,10 @@ const translations = {
     transcribeDictating: "Pare o ditado antes de transcrever",
     dictationBusy: "Aguarde a transcrição atual",
     finalizeBannerLabel: "Transcrevendo em segundo plano",
+    transcriptionIncomplete:
+      "A transcrição ficou incompleta. O texto até aqui está no Histórico, como Parcial, e a gravação continua em Gravar para você transcrever de novo.",
+    transcriptionFailed:
+      "A transcrição falhou. A gravação continua em Gravar para você tentar de novo.",
     showDetails: "Detalhes",
     hideDetails: "Esconder",
     glossary: "Glossário",
@@ -228,6 +232,10 @@ const translations = {
     transcribeDictating: "Stop the dictation before transcribing",
     dictationBusy: "Wait for the current transcription",
     finalizeBannerLabel: "Transcribing in background",
+    transcriptionIncomplete:
+      "The transcription is incomplete. The text so far is in History, marked Partial, and the recording is still under Record so you can transcribe it again.",
+    transcriptionFailed:
+      "The transcription failed. The recording is still under Record so you can try again.",
     showDetails: "Details",
     hideDetails: "Hide",
     glossary: "Glossary",

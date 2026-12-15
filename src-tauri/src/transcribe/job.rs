@@ -49,6 +49,10 @@ impl TranscriptionJob {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    pub fn is_transcribing(&self, pending: i64) -> bool {
+        matches!(self.kind, JobKind::PendingFile { pending_id, .. } if pending_id == pending)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -355,15 +359,15 @@ pub fn run_finalize_dictation(
             // Whisper failure (for example a failed allocation in the
             // encoder). If we already have accumulated text — either
             // from segments produced before the failure OR from the prefix we
-            // started with — complete with that text. Losing the un-transcribed
-            // tail is strictly better than discarding the whole dictation.
+            // started with — keep that text and say it is not all of it, so
+            // `save_completion` keeps the audio.
             let fallback = take_accumulator(&accumulated, committed_prefix);
             if !fallback.has_text() {
                 log::error!("finalize id={} error: {} (no fallback text)", id, e);
                 FinalizeOutcome::Error(e)
             } else {
                 log::warn!(
-                    "finalize id={} error: {} — completing with fallback text ({} chars)",
+                    "finalize id={} error: {} — keeping the text so far ({} chars)",
                     id,
                     e,
                     fallback.text.trim().len()
@@ -451,6 +455,18 @@ struct CompletePayload {
     transcription: crate::db::store::Transcription,
 }
 
+/// Error the UI turns into a message: the text so far and the recording were
+/// both kept.
+const INCOMPLETE: &str = "transcription_incomplete";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Saved {
+    Finished,
+    /// Whisper failed partway through a recording. It is still pending, so
+    /// the user can transcribe it again.
+    StoppedEarly,
+}
+
 /// Saves the transcription, and only once it is safely stored releases the
 /// source audio. On failure the WAV stays, with its pending row if it has
 /// one, so the user can transcribe it again. The final text is still written
@@ -459,9 +475,17 @@ fn save_completion(
     store: &Store,
     job: &TranscriptionJob,
     completion: &Completion,
-) -> Result<(), String> {
+) -> Result<Saved, String> {
     let segments = segments_to_store(&job.kind, &completion.segments);
-    if let Err(e) = store.complete_with_segments(
+    let stopped_early =
+        matches!(job.kind, JobKind::PendingFile { .. }) && !completion.covers_all_audio;
+    let write = if stopped_early {
+        Store::keep_partial_with_segments
+    } else {
+        Store::complete_with_segments
+    };
+    if let Err(e) = write(
+        store,
         job.id,
         &completion.final_text,
         completion.duration_secs,
@@ -478,6 +502,9 @@ fn save_completion(
         }
         return Err(e);
     }
+    if stopped_early {
+        return Ok(Saved::StoppedEarly);
+    }
 
     match &job.kind {
         JobKind::Dictation { nothing_lost } if *nothing_lost && completion.covers_all_audio => {
@@ -492,6 +519,9 @@ fn save_completion(
             pending_id,
             ..
         } => {
+            if let Err(e) = store.replace_earlier_attempts(job.id, *pending_id) {
+                log::warn!("finish_job id={}: earlier attempts kept: {}", job.id, e);
+            }
             if let Err(e) = std::fs::remove_file(wav_path) {
                 log::warn!("finish_job: failed to remove WAV {:?}: {}", wav_path, e);
             }
@@ -500,7 +530,7 @@ fn save_completion(
             }
         }
     }
-    Ok(())
+    Ok(Saved::Finished)
 }
 
 /// Apply the terminal effect of a finalize run to the DB and the filesystem,
@@ -523,11 +553,17 @@ pub fn finish_job(
                 .lock()
                 .map_err(|_| "Database unavailable".to_string())
                 .and_then(|s| {
-                    save_completion(&s, &job, &completion)?;
-                    s.get(id)
+                    let saved = save_completion(&s, &job, &completion)?;
+                    Ok((saved, s.get(id)?))
                 });
             match saved {
-                Ok(transcription) => {
+                Ok((Saved::StoppedEarly, _)) => {
+                    log::warn!("finish_job id={} stopped early; recording kept", id);
+                    let error = INCOMPLETE.to_string();
+                    let _ = app_handle.emit("transcription://error", ErrorPayload { id, error });
+                    false
+                }
+                Ok((Saved::Finished, transcription)) => {
                     let _ = app_handle.emit(
                         "transcription://complete",
                         CompletePayload { id, transcription },
@@ -574,6 +610,19 @@ mod tests {
         assert_eq!(job.id, 7);
         assert_eq!(job.committed_text, "");
         assert!(!job.is_cancelled());
+    }
+
+    #[test]
+    fn a_job_knows_which_recording_it_is_transcribing() {
+        let recording = JobKind::PendingFile {
+            wav_path: PathBuf::new(),
+            pending_id: 3,
+            activity: None,
+        };
+        assert!(TranscriptionJob::new(1, recording.clone()).is_transcribing(3));
+        assert!(!TranscriptionJob::new(1, recording).is_transcribing(1));
+        let dictation = JobKind::Dictation { nothing_lost: true };
+        assert!(!TranscriptionJob::new(3, dictation).is_transcribing(3));
     }
 
     #[test]
@@ -808,6 +857,51 @@ mod tests {
             .unwrap()
             .iter()
             .all(|s| s.speaker.is_none()));
+    }
+
+    #[test]
+    fn a_recording_transcribed_partway_stays_for_a_retry() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let id = store.insert_partial("Reunião", "pt").unwrap();
+        let (job, wav, pending_id) = pending_file_job(&store, id);
+        let completion = Completion {
+            covers_all_audio: false,
+            ..completion()
+        };
+
+        assert_eq!(
+            save_completion(&store, &job, &completion),
+            Ok(Saved::StoppedEarly)
+        );
+
+        assert!(wav.exists(), "recording deleted");
+        assert!(store.get_pending(pending_id).is_ok());
+        assert_eq!(store.get(id).unwrap().status, "partial");
+    }
+
+    #[test]
+    fn a_good_retry_replaces_the_attempt_that_stopped_early() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::new(db.path()).unwrap();
+        let (mut job, wav, pending_id) = pending_file_job(&store, 0);
+        job.id = store.insert_attempt("1", "pt", pending_id).unwrap();
+        let first = job.id;
+        let partway = Completion {
+            covers_all_audio: false,
+            ..completion()
+        };
+        save_completion(&store, &job, &partway).unwrap();
+        job.id = store.insert_attempt("2", "pt", pending_id).unwrap();
+
+        assert_eq!(
+            save_completion(&store, &job, &completion()),
+            Ok(Saved::Finished)
+        );
+
+        assert!(store.get(first).is_err());
+        assert_eq!(store.get(job.id).unwrap().status, "complete");
+        assert!(!wav.exists());
     }
 
     #[test]

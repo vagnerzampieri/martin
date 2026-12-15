@@ -59,7 +59,7 @@ fn read_state(store: &Mutex<Store>, id: i64) -> Result<(String, String, Choice, 
         transcription.title,
         transcription.text,
         choice::load(&store)?,
-        store.auto_titles_enabled()?,
+        store.auto_titles_enabled()? && !store.title_edited(id)?,
     ))
 }
 
@@ -145,6 +145,14 @@ mod tests {
         let new = retitle(&f.store, f.id, |_, _| Ok("\"Orçamento de março.\"".into())).unwrap();
         assert_eq!(new.as_deref(), Some("Orçamento de março"));
         assert_eq!(title_of(&f), "Orçamento de março");
+    }
+
+    #[test]
+    fn retitle_leaves_a_title_typed_before_the_transcription_finished() {
+        let f = ready();
+        f.store.lock().unwrap().rename(f.id, "Meu título").unwrap();
+        assert_eq!(retitle(&f.store, f.id, never_called).unwrap(), None);
+        assert_eq!(title_of(&f), "Meu título");
     }
 
     #[test]

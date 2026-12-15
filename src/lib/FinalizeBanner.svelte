@@ -1,5 +1,5 @@
 <script>
-    import { finalizeProgress, requestCancel } from "./finalizeProgress.js";
+    import { failureMessage, finalizeProgress, requestCancel, resetFinalize } from "./finalizeProgress.js";
     import { t } from "./i18n.js";
     import { tick } from "svelte";
 
@@ -19,6 +19,11 @@
         CIRCUMFERENCE * (1 - Math.max(0, Math.min(100, percent)) / 100),
     );
     let cancelling = $derived($finalizeProgress.phase === "cancelling");
+
+    // The job can end while the user is still deciding.
+    $effect(() => {
+        if ($finalizeProgress.phase === "idle") confirming = false;
+    });
 
     async function openConfirm() {
         if (cancelling) return;
@@ -114,6 +119,11 @@
             <pre>{$finalizeProgress.liveText}</pre>
         </div>
     {/if}
+{:else if $finalizeProgress.failure}
+    <div class="banner failed" role="alert">
+        <span class="label">{failureMessage($finalizeProgress.failure)}</span>
+        <button class="btn-details" onclick={resetFinalize}>{t("close")}</button>
+    </div>
 {/if}
 
 {#if confirming}
@@ -151,6 +161,12 @@
         padding: 8px 16px;
         background: var(--surface);
         border-bottom: 1px solid var(--border);
+    }
+    .banner.failed {
+        border-bottom-color: var(--accent);
+    }
+    .banner.failed .label {
+        color: var(--text);
     }
     .ring {
         position: relative;
