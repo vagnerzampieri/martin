@@ -43,7 +43,15 @@ pub struct DictatedText {
     pub waited: bool,
 }
 
-pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<DictatedText, String> + Send>;
+/// Waiting for an app job to give the model back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelWait {
+    Started,
+    Ended,
+}
+
+pub type Transcribe =
+    Box<dyn Fn(&[f32], &dyn Fn(ModelWait)) -> Result<DictatedText, String> + Send>;
 
 /// Starts loading the model and returns at once.
 pub type WarmModel = Box<dyn Fn() + Send>;
@@ -237,7 +245,14 @@ fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedT
         return None;
     }
     emit_state(deps, "transcribing", None);
-    Some((deps.transcribe)(&samples))
+    let on_wait = |wait| {
+        let state = match wait {
+            ModelWait::Started => "waiting",
+            ModelWait::Ended => "transcribing",
+        };
+        emit_state(deps, state, None);
+    };
+    Some((deps.transcribe)(&samples, &on_wait))
 }
 
 const WAITED_REASON: &str =
@@ -425,8 +440,12 @@ mod tests {
             },
             transcribe: {
                 let n = transcribes.clone();
-                Box::new(move |_| {
+                Box::new(move |_, on_wait| {
                     n.fetch_add(1, Ordering::SeqCst);
+                    if waited {
+                        on_wait(ModelWait::Started);
+                        on_wait(ModelWait::Ended);
+                    }
                     on_transcribe();
                     if let Some(message) = transcribe_error {
                         return Err(message.to_string());
@@ -829,6 +848,16 @@ mod tests {
         });
         h.press_hold_release(1000);
         h.finish();
+        assert_eq!(
+            *h.states.lock().unwrap(),
+            [
+                "recording",
+                "transcribing",
+                "waiting",
+                "transcribing",
+                "idle"
+            ]
+        );
         assert_eq!(h.key_sends.load(Ordering::SeqCst), 0);
         assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
         assert_eq!(h.notifies.load(Ordering::SeqCst), 1);

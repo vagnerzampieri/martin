@@ -4,7 +4,7 @@
 use tauri::Manager;
 
 use super::controller::{self, GlobalDictationStatus, Trigger};
-use super::service::{DictatedText, ModelHooks};
+use super::service::{DictatedText, ModelHooks, ModelWait};
 use crate::{postprocess, AppState};
 
 pub async fn enable(
@@ -23,7 +23,9 @@ pub async fn enable(
         transcribe: {
             let app = app.clone();
             let language = language.clone();
-            Box::new(move |samples: &[f32]| transcribe(&app, samples, &language))
+            Box::new(move |samples: &[f32], on_wait: &dyn Fn(ModelWait)| {
+                transcribe(&app, samples, &language, on_wait)
+            })
         },
     };
     controller::enable(&app, &language, model, trigger).await
@@ -65,11 +67,17 @@ fn transcribe(
     app: &tauri::AppHandle,
     samples: &[f32],
     language: &str,
+    on_wait: &dyn Fn(ModelWait),
 ) -> Result<DictatedText, String> {
     use std::panic::AssertUnwindSafe;
 
     let state = app.state::<AppState>();
-    let taken = state.model.take_for_global()?;
+    let taken = state
+        .model
+        .take_for_global(|| on_wait(ModelWait::Started))?;
+    if taken.waited {
+        on_wait(ModelWait::Ended);
+    }
     let prompt = crate::glossary_prompt(&state.store);
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         taken

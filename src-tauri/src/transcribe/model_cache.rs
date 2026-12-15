@@ -141,12 +141,17 @@ impl<T> ModelCache<T> {
             .transpose()
     }
 
-    /// Blocks for as long as an app job holds the model.
-    pub fn take_for_global(self: &Arc<Self>) -> Result<GlobalLoan<T>, ModelError> {
-        let taken = shared_transcriber::claim_for_global(&self.slot, &self.holders, || {
-            std::thread::sleep(GLOBAL_POLL)
-        })
-        .map_err(ModelError::Failed)?;
+    /// Blocks for as long as an app job holds the model; `on_wait` runs when
+    /// such a wait starts.
+    pub fn take_for_global(
+        self: &Arc<Self>,
+        on_wait: impl FnMut(),
+    ) -> Result<GlobalLoan<T>, ModelError> {
+        let taken =
+            shared_transcriber::claim_for_global(&self.slot, &self.holders, on_wait, || {
+                std::thread::sleep(GLOBAL_POLL)
+            })
+            .map_err(ModelError::Failed)?;
         Ok(GlobalLoan {
             loan: self.lend(taken.claim, taken.cached)?,
             waited: taken.waited,
@@ -234,7 +239,7 @@ mod tests {
         let loan = cache.take_for_app().unwrap();
         assert_eq!(*loan, "model");
         drop(loan);
-        drop(cache.take_for_global().unwrap().loan);
+        drop(cache.take_for_global(|| {}).unwrap().loan);
         assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
@@ -284,7 +289,10 @@ mod tests {
         let cache: Arc<ModelCache<()>> = Arc::new(ModelCache::new(|| Err(ModelError::Missing)));
         assert_eq!(cache.take_for_app().err(), Some(ModelError::Missing));
         cache.warm();
-        assert_eq!(cache.take_for_global().err(), Some(ModelError::Missing));
+        assert_eq!(
+            cache.take_for_global(|| {}).err(),
+            Some(ModelError::Missing)
+        );
     }
 
     #[test]
