@@ -61,6 +61,21 @@ A setting for the idle time, and loading early for the in-app paths.
 
 ## Acceptance
 
-- Idle memory of the real app measured before and after.
-- First-dictation latency: time from release to text with the load started on
-  press, against a model already loaded.
+Measured on the real app (release builds of main and of this branch) in a
+headless desktop session, with synthetic key presses and one Common Voice
+sentence played into a virtual microphone. Resident memory of the main
+process, one run each.
+
+| | Before | After |
+|---|---|---|
+| Idle, global dictation on, never used | 616 MB | 143 MB |
+| After four dictations | 647 MB | 654 MB |
+| 5.6 min after the last one | not measured (never dropped) | 189 MB |
+
+| 3 s hold, release to text | Time |
+|---|---|
+| Before, first dictation (model preloaded) | 601 ms |
+| After, first dictation (loaded on press in 183 ms) | 583 ms |
+| After, first one following an idle drop (loaded in 748 ms) | 584 ms |
+
+The wait only grows when the speech is shorter than the load.
