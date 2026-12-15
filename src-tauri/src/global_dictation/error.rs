@@ -26,6 +26,11 @@ pub enum DictationError {
         text: String,
     },
     Shortcut(String),
+    /// Only a warning: the user removed the combination on the desktop.
+    NoShortcut,
+    /// The change was cancelled or refused, and the old one is back.
+    ShortcutUnchanged,
+    UnusableShortcut,
     /// Only a warning: the text is still copied.
     PasteKey(String),
     Start(String),
@@ -66,7 +71,12 @@ impl DictationError {
 
     fn detail(&self) -> Option<&str> {
         match self {
-            Self::NoMicrophone | Self::ModelMissing | Self::Cpu => None,
+            Self::NoMicrophone
+            | Self::ModelMissing
+            | Self::NoShortcut
+            | Self::ShortcutUnchanged
+            | Self::UnusableShortcut
+            | Self::Cpu => None,
             Self::Microphone(detail)
             | Self::Model(detail)
             | Self::Transcription(detail)
@@ -107,6 +117,18 @@ impl DictationError {
             Self::Shortcut(_) => (
                 "O atalho não está disponível neste ambiente.",
                 "The shortcut is not available on this desktop.",
+            ),
+            Self::NoShortcut => (
+                "Nenhum atalho definido. Clique em Trocar atalho para escolher um.",
+                "No shortcut is set. Click Change shortcut to pick one.",
+            ),
+            Self::ShortcutUnchanged => (
+                "O atalho continua o mesmo: a troca foi cancelada ou a combinação já está em uso.",
+                "The shortcut is still the same: the change was cancelled or the combination is already in use.",
+            ),
+            Self::UnusableShortcut => (
+                "Use Ctrl, Alt ou Super com outra tecla, ou uma tecla de função, como F9.",
+                "Use Ctrl, Alt or Super with another key, or a function key such as F9.",
             ),
             Self::PasteKey(_) => (
                 "Não é possível colar automaticamente. O texto será apenas copiado.",
@@ -201,6 +223,9 @@ mod tests {
             DictationError::ClipboardUnavailable(detail()),
             DictationError::text_lost(detail(), "olá mundo"),
             DictationError::Shortcut(detail()),
+            DictationError::NoShortcut,
+            DictationError::ShortcutUnchanged,
+            DictationError::UnusableShortcut,
             DictationError::PasteKey(detail()),
             DictationError::Start(detail()),
             DictationError::Settings(detail()),

@@ -3,9 +3,15 @@
     import { listen } from "@tauri-apps/api/event";
     import { onMount, onDestroy } from "svelte";
     import { t, locale } from "./i18n.js";
+    import { shortcutLabel } from "./shortcut.js";
+    import ShortcutPicker from "./ShortcutPicker.svelte";
 
     let enabled = $state(false);
     let busy = $state(false);
+    let shortcut = $state("");
+    /** @type {string | null} */
+    let backend = $state(null);
+    let changing = $state(false);
     let error = $state("");
     /** @type {"idle" | "recording" | "transcribing" | "waiting" | "error"} */
     let phase = $state("idle");
@@ -14,9 +20,12 @@
     let unlisteners = [];
     let destroyed = false;
 
-    /** @param {{ enabled: boolean, error: string | null }} status */
+    /** @param {{ enabled: boolean, backend: string | null, shortcut: string, changing: boolean, error: string | null }} status */
     function applyStatus(status) {
         enabled = status.enabled;
+        backend = status.backend;
+        shortcut = status.shortcut;
+        changing = status.changing;
         error = status.error ?? "";
     }
 
@@ -79,6 +88,24 @@
         }
     }
 
+    /** @param {string} wanted */
+    async function changeShortcut(wanted) {
+        error = "";
+        busy = true;
+        try {
+            applyStatus(
+                await invoke("change_global_dictation_shortcut", {
+                    shortcut: wanted,
+                    language: locale,
+                }),
+            );
+        } catch (err) {
+            error = String(err);
+        } finally {
+            busy = false;
+        }
+    }
+
     const stateKeys = {
         idle: "globalDictation.stateIdle",
         recording: "globalDictation.stateRecording",
@@ -93,12 +120,18 @@
         <input
             type="checkbox"
             checked={enabled}
-            disabled={busy}
+            disabled={busy || changing}
             onchange={toggle}
         />
-        {t("globalDictation.label")}
+        {t("globalDictation.label")}{shortcut ? ` (${shortcutLabel(shortcut)})` : ""}
     </label>
     {#if enabled}
+        <ShortcutPicker
+            desktopAsks={backend === "portal"}
+            busy={busy || changing}
+            {changing}
+            onPick={changeShortcut}
+        />
         <div class="status state-{phase}" role="status">
             {t(stateKeys[phase] ?? stateKeys.idle)}{message ? `: ${message}` : ""}
         </div>
