@@ -80,8 +80,15 @@ impl DictationSinks {
         self.last_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
         if let Ok(mut guard) = self.writer.lock() {
             if let Some(writer) = guard.as_mut() {
+                let sample_rate = writer.spec().sample_rate;
+                let seconds_before = writer.duration() / sample_rate;
                 for sample in samples.iter_i16() {
                     let _ = writer.write_sample(sample);
+                }
+                // A flush also updates the length in the header. Without it
+                // the file of a crashed dictation reads as empty.
+                if writer.duration() / sample_rate > seconds_before {
+                    let _ = writer.flush();
                 }
             }
         }
@@ -525,6 +532,28 @@ mod tests {
         sinks.write(MicSamples::I16(&[0, i16::MAX]));
         assert_eq!(peak_of(&sinks), 1.0);
         assert_eq!(*sinks.buffer.lock().unwrap(), [0.1, -0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn audio_is_readable_after_a_crash_up_to_the_last_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dictation_1.wav");
+        let writer = AudioWavWriter::new(&path, 16_000, 2).unwrap();
+        let sinks = DictationSinks {
+            buffer: Arc::default(),
+            last_peak_bits: Arc::default(),
+            writer: writer.writer_handle(),
+        };
+
+        // 2.5 s of stereo audio in callback-sized blocks.
+        for _ in 0..80 {
+            sinks.write(MicSamples::I16(&[1; 1_000]));
+        }
+        // A killed process never runs the destructor that closes the file.
+        std::mem::forget((sinks, writer));
+
+        let readable = hound::WavReader::open(&path).unwrap().duration();
+        assert!((32_000..=40_000).contains(&readable), "{readable} frames");
     }
 
     fn peak_of(sinks: &DictationSinks) -> f32 {

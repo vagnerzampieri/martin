@@ -16,6 +16,7 @@ Every in-app dictation writes `dictation_<ms>.wav` and nothing ever deletes it. 
 
 - Dictation saved as complete: the file is deleted and `audio_path` cleared.
 - Dictation failed or app crashed: file and `audio_path` stay.
+- While recording, the WAV header is updated once a second. Otherwise the file left by a crash says it has no samples and opens as empty.
 - Row deleted from the History, or dictation cancelled while finalizing: the row goes first, then the file.
 - Dictation that fails to start: its file is deleted.
 - Startup, after the empty-partial sweep: `dictation_*.wav` files in the data folder that no row names are deleted. This removes files left by earlier versions.
