@@ -72,33 +72,43 @@
         if (e.key === "Escape") query = "";
     }
 
-    // An AI title can land while the list is open.
+    /**
+     * Runs `handler` on a Tauri event until the returned function is called.
+     * @param {string} name
+     * @param {(payload: any) => void} handler
+     */
+    function onEvent(name, handler) {
+        const listening = listen(name, (event) => handler(event.payload));
+        return () => void listening.then((stop) => stop());
+    }
+
+    // A title can land and a transcription can end while the list is open.
     onMount(() => {
-        /** @type {(() => void) | null} */
-        let unlisten = null;
-        let destroyed = false;
-        listen("transcription://title", (event) => {
-            const payload = /** @type {{ id: number, title: string }} */ (event.payload);
-            transcriptions = applyTitle(transcriptions, payload);
-        }).then((stop) => {
-            if (destroyed) stop();
-            else unlisten = stop;
-        });
-        return () => {
-            destroyed = true;
-            unlisten?.();
-        };
+        const stops = [
+            onEvent("transcription://title", (payload) => {
+                transcriptions = applyTitle(transcriptions, payload);
+            }),
+            ...["complete", "cancelled", "error"].map((end) =>
+                onEvent(`transcription://${end}`, refresh),
+            ),
+        ];
+        load();
+        return () => stops.forEach((stop) => stop());
     });
 
-    onMount(async () => {
+    async function load() {
         try {
             transcriptions = await invoke("list_transcriptions");
         } catch (e) {
             error = `${t("loadError")}: ${e}`;
         }
         loading = false;
+    }
 
-    });
+    function refresh() {
+        load();
+        if (searching) runSearch(query);
+    }
 
     async function loadAiStatus() {
         try {

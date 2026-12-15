@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
+import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n.js";
 
 /** @type {Record<string, (event: { payload: any }) => void>} */
@@ -27,6 +28,8 @@ const banner = async () => {
 
 beforeEach(async () => {
     vi.resetModules();
+    vi.mocked(invoke).mockReset();
+    vi.stubGlobal("window", new EventTarget());
     finalize = await import("./finalizeProgress.js");
     await finalize.initFinalizeListeners();
 });
@@ -63,4 +66,27 @@ it("drops the notice when it is closed or another transcription starts", () => {
     fail("boom");
     finalize.resetFinalize();
     expect(get(finalize.finalizeProgress).failure).toBe("");
+});
+
+it("keeps the notice when a dictation ends", () => {
+    vi.useFakeTimers();
+    finalize.beginFinalize({ pendingId: 3 });
+    fail("boom");
+
+    handlers["transcription://complete"]({ payload: { id: 9 } });
+    handlers["transcription://cancelled"]({ payload: { id: 9 } });
+    vi.advanceTimersByTime(1000);
+    vi.useRealTimers();
+
+    expect(get(finalize.finalizeProgress).failure).toBe("boom");
+});
+
+it("ignores a cancel confirmed after the job ended", async () => {
+    finalize.beginFinalize({ pendingId: 3 });
+    fail("boom");
+
+    await finalize.requestCancel();
+
+    expect(get(finalize.finalizeProgress).phase).toBe("idle");
+    expect(invoke).not.toHaveBeenCalled();
 });

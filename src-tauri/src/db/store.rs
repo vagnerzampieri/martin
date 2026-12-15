@@ -310,11 +310,13 @@ impl Store {
         Ok(())
     }
 
+    /// Sets a title the app made up. One the user typed stays.
     pub fn update_title(&self, id: i64, title: &str) -> Result<(), String> {
         let affected = self
             .conn
             .execute(
-                "UPDATE transcriptions SET title = ?1 WHERE id = ?2",
+                "UPDATE transcriptions
+                 SET title = CASE title_edited WHEN 1 THEN title ELSE ?1 END WHERE id = ?2",
                 params![title, id],
             )
             .map_err(|e| format!("Failed to update title: {}", e))?;
@@ -326,10 +328,12 @@ impl Store {
 
     /// Partial rows that have no text and no duration, with their audio: the
     /// app was killed, or the transcription failed, before any text was saved.
+    /// Not an attempt the user titled, as a retry takes that title over.
     pub fn empty_partials(&self) -> Result<Vec<(i64, Option<String>)>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, audio_path FROM transcriptions WHERE status = 'partial' AND text = '' AND duration_secs = 0.0")
+            .prepare("SELECT id, audio_path FROM transcriptions WHERE status = 'partial' AND text = '' AND duration_secs = 0.0
+                 AND NOT (title_edited = 1 AND pending_recording_id IS NOT NULL)")
             .map_err(|e| format!("Failed to prepare query: {}", e))?;
         let rows = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))

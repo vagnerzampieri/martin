@@ -257,6 +257,7 @@
                             <button
                                 class="btn-delete"
                                 onclick={() => deletePending(pending.id)}
+                                disabled={$finalizeProgress.startedFromPendingId === pending.id}
                             >
                                 ×
                             </button>

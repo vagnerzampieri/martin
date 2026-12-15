@@ -20,6 +20,11 @@
     );
     let cancelling = $derived($finalizeProgress.phase === "cancelling");
 
+    // The job can end while the user is still deciding.
+    $effect(() => {
+        if ($finalizeProgress.phase === "idle") confirming = false;
+    });
+
     async function openConfirm() {
         if (cancelling) return;
         lastFocused = /** @type {HTMLElement | null} */ (document.activeElement);

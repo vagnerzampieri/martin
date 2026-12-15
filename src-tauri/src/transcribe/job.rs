@@ -49,6 +49,10 @@ impl TranscriptionJob {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    pub fn is_transcribing(&self, pending: i64) -> bool {
+        matches!(self.kind, JobKind::PendingFile { pending_id, .. } if pending_id == pending)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -355,15 +359,15 @@ pub fn run_finalize_dictation(
             // Whisper failure (for example a failed allocation in the
             // encoder). If we already have accumulated text — either
             // from segments produced before the failure OR from the prefix we
-            // started with — complete with that text. Losing the un-transcribed
-            // tail is strictly better than discarding the whole dictation.
+            // started with — keep that text and say it is not all of it, so
+            // `save_completion` keeps the audio.
             let fallback = take_accumulator(&accumulated, committed_prefix);
             if !fallback.has_text() {
                 log::error!("finalize id={} error: {} (no fallback text)", id, e);
                 FinalizeOutcome::Error(e)
             } else {
                 log::warn!(
-                    "finalize id={} error: {} — completing with fallback text ({} chars)",
+                    "finalize id={} error: {} — keeping the text so far ({} chars)",
                     id,
                     e,
                     fallback.text.trim().len()
@@ -606,6 +610,19 @@ mod tests {
         assert_eq!(job.id, 7);
         assert_eq!(job.committed_text, "");
         assert!(!job.is_cancelled());
+    }
+
+    #[test]
+    fn a_job_knows_which_recording_it_is_transcribing() {
+        let recording = JobKind::PendingFile {
+            wav_path: PathBuf::new(),
+            pending_id: 3,
+            activity: None,
+        };
+        assert!(TranscriptionJob::new(1, recording.clone()).is_transcribing(3));
+        assert!(!TranscriptionJob::new(1, recording).is_transcribing(1));
+        let dictation = JobKind::Dictation { nothing_lost: true };
+        assert!(!TranscriptionJob::new(3, dictation).is_transcribing(3));
     }
 
     #[test]

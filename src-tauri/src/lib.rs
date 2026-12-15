@@ -770,6 +770,12 @@ fn list_pending_recordings(state: State<'_, AppState>) -> Result<Vec<PendingReco
 
 #[tauri::command]
 fn delete_pending_recording(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    // Held to the end, so no transcription of it can start meanwhile.
+    let job = state.current_job.lock().map_err(|e| e.to_string())?;
+    if job.as_ref().is_some_and(|job| job.is_transcribing(id)) {
+        return Err("This recording is being transcribed".to_string());
+    }
+
     let file_path = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let pending = store.get_pending(id)?;

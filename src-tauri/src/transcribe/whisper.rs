@@ -75,7 +75,7 @@ impl Transcriber {
             .map_err(|e| format!("Failed to get segments: {}", e))?;
 
         let segments: Vec<String> = (0..num_segments)
-            .map(|i| state.full_get_segment_text(i))
+            .map(|i| state.full_get_segment_text_lossy(i))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to extract segment text: {}", e))?;
 
@@ -153,7 +153,7 @@ impl Transcriber {
             .map_err(|e| format!("Failed to get segments: {}", e))?;
 
         let segments: Vec<String> = (0..num_segments)
-            .map(|i| state.full_get_segment_text(i))
+            .map(|i| state.full_get_segment_text_lossy(i))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to extract segment text: {}", e))?;
 
@@ -178,7 +178,7 @@ impl Transcriber {
         on_progress: P,
         mut on_segment: S,
         should_abort: A,
-    ) -> Result<String, String>
+    ) -> Result<(), String>
     where
         P: FnMut(i32) + Send + 'static,
         S: FnMut(Segment) + Send + 'static,
@@ -220,18 +220,8 @@ impl Transcriber {
 
         state
             .full(params, samples)
-            .map_err(|e| format!("Transcription failed: {}", e))?;
-
-        let num_segments = state
-            .full_n_segments()
-            .map_err(|e| format!("Failed to get segments: {}", e))?;
-
-        let segments: Vec<String> = (0..num_segments)
-            .map(|i| state.full_get_segment_text(i))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to extract segment text: {}", e))?;
-
-        Ok(segments.join(" ").trim().to_string())
+            .map(|_| ())
+            .map_err(|e| format!("Transcription failed: {}", e))
     }
 
     pub fn load_wav_as_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
@@ -647,9 +637,7 @@ mod tests {
         }
     }
 
-    fn transcribe_silence_counting_abort_polls(
-        abort_answer: bool,
-    ) -> (Result<String, String>, usize) {
+    fn transcribe_silence_counting_abort_polls(abort_answer: bool) -> (Result<(), String>, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 

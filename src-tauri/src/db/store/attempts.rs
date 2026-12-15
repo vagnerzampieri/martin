@@ -173,6 +173,28 @@ mod tests {
     }
 
     #[test]
+    fn a_title_the_app_made_up_does_not_replace_a_typed_one() {
+        let (store, _file) = store();
+        let id = store.insert_partial("Ditado", "pt").unwrap();
+        store.rename(id, "Capítulo dois").unwrap();
+
+        store.update_title(id, "Ditado 15/12").unwrap();
+
+        assert_eq!(store.get(id).unwrap().title, "Capítulo dois");
+    }
+
+    #[test]
+    fn an_empty_attempt_is_worth_keeping_only_for_its_typed_title() {
+        let (store, _file) = store();
+        let pending = store.save_pending("/tmp/a.wav", 60.0, None).unwrap();
+        let titled = store.insert_attempt("1", "pt", pending).unwrap();
+        store.rename(titled, "Orçamento").unwrap();
+        let untitled = store.insert_attempt("2", "pt", pending).unwrap();
+
+        assert_eq!(store.empty_partials(), Ok(vec![(untitled, None)]));
+    }
+
+    #[test]
     fn deleting_the_recording_keeps_its_attempts() {
         let (store, _file) = store();
         let pending = store.save_pending("/tmp/a.wav", 60.0, None).unwrap();

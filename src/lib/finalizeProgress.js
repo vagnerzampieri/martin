@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logError } from "./log.js";
@@ -56,11 +56,12 @@ export async function initFinalizeListeners() {
 
     await listen("transcription://complete", (event) => {
         const transcription = event.payload?.transcription;
-        finalizeProgress.update((s) =>
-            s.phase === "idle" ? s : { ...s, percent: 100 },
-        );
-        // Reset to idle after a brief moment so the bar can show 100% briefly.
-        setTimeout(() => finalizeProgress.set({ ...initial }), 250);
+        // Idle means a dictation finished; a notice on screen is not its own.
+        if (get(finalizeProgress).phase !== "idle") {
+            finalizeProgress.update((s) => ({ ...s, percent: 100 }));
+            // Reset to idle after a brief moment so the bar can show 100% briefly.
+            setTimeout(() => finalizeProgress.set({ ...initial }), 250);
+        }
         // Broadcast for side effects (remove pending from list, navigate).
         window.dispatchEvent(
             new CustomEvent("finalize:complete", { detail: transcription }),
@@ -68,7 +69,7 @@ export async function initFinalizeListeners() {
     });
 
     await listen("transcription://cancelled", () => {
-        finalizeProgress.set({ ...initial });
+        finalizeProgress.update((s) => (s.phase === "idle" ? s : { ...initial }));
         window.dispatchEvent(new CustomEvent("finalize:cancelled"));
     });
 
@@ -117,9 +118,11 @@ export function beginFinalize({ id, pendingId, jobLabel } = {}) {
 
 /**
  * Ask the backend to cancel the in-progress finalize. The terminal
- * `cancelled` event will reset the store.
+ * `cancelled` event will reset the store. Without a running job no event
+ * would come, so a request that arrives too late does nothing.
  */
 export async function requestCancel() {
+    if (get(finalizeProgress).phase !== "finalizing") return;
     finalizeProgress.update((s) => ({ ...s, phase: "cancelling" }));
     try {
         await invoke("cancel_job");
