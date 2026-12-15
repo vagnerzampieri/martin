@@ -47,6 +47,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Non-blocking stop** — stopping long recordings runs mixing in the background, UI stays responsive
 - **Record while transcribing** — start a new recording or import another file while a previous transcription is still finalizing; progress is shown as a non-modal banner at the top of the app and stays visible across tabs
 - **Cancel a transcription** — stop a transcription that is still running; the recording stays in the pending list
+- **Safe to retry** — if a transcription fails partway, the recording stays in the pending list and the text so far is kept in the history, marked Partial. A retry that works replaces it and keeps a title you typed; the summary and questions of the partial one are deleted
 - **Live transcription preview (opt-in)** — turn on **Show live transcription** / **Mostrar transcrição ao vivo** before or during a recording to see the text of both the mic and system audio as it is spoken; the preview is never saved, the stored transcription still comes from the full recording
 - **Timestamped segments** — each transcribed passage is stored with its start and end time, used for SRT export and the You / Others labels
 
@@ -285,6 +286,7 @@ src-tauri/src/
 │   └── wav_writer.rs   # Thread-safe WAV writer (used by recorder and dictation)
 ├── db/
 │   ├── store.rs        # SQLite CRUD for transcriptions, segments, pending recordings, glossary, settings
+│   ├── store/attempts.rs # Attempts at transcribing a recording; the good one replaces the rest
 │   ├── store/prompt_templates.rs # Summary prompt templates and which one a summary uses
 │   ├── store/live_preview.rs # Live preview toggle setting
 │   ├── store/chat.rs   # Questions and answers kept per transcription

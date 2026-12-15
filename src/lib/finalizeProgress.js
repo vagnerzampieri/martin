@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { logError } from "./log.js";
 import { appendLiveText } from "./liveText.js";
+import { t } from "./i18n.js";
 
 // Global, single-source-of-truth state for the pending-file finalize that
 // the chunked/sequential transcription path produces. The dictation finalize
@@ -15,7 +16,8 @@ import { appendLiveText } from "./liveText.js";
 //   phase:                'idle' | 'finalizing' | 'cancelling'
 //   jobLabel:             string         — short caption (e.g. "Recorded: 23m 37s")
 //   startedFromPendingId: number | null  — the pending row id this came from
-/** @type {{ id: number|null, percent: number, liveText: string, phase: string, jobLabel: string, startedFromPendingId: number|null }} */
+//   failure:              string         — why the last one failed, until closed
+/** @type {{ id: number|null, percent: number, liveText: string, phase: string, jobLabel: string, startedFromPendingId: number|null, failure: string }} */
 const initial = {
     id: null,
     percent: 0,
@@ -23,6 +25,7 @@ const initial = {
     phase: "idle",
     jobLabel: "",
     startedFromPendingId: null,
+    failure: "",
 };
 
 export const finalizeProgress = writable(initial);
@@ -70,12 +73,28 @@ export async function initFinalizeListeners() {
     });
 
     await listen("transcription://error", (event) => {
-        const detail = event.payload?.error ?? "Unknown error";
-        finalizeProgress.set({ ...initial });
-        window.dispatchEvent(
-            new CustomEvent("finalize:error", { detail }),
+        const failure = event.payload?.error ?? "Unknown error";
+        // Idle means the error belongs to a dictation, which shows its own.
+        finalizeProgress.update((s) =>
+            s.phase === "idle" ? s : { ...initial, failure },
         );
     });
+}
+
+/** Back to idle: the job never started, or the user closed its failure. */
+export function resetFinalize() {
+    finalizeProgress.set({ ...initial });
+}
+
+/**
+ * What to tell the user about a failed recording. Whatever the reason, the
+ * recording is still in the pending list.
+ * @param {string} failure
+ */
+export function failureMessage(failure) {
+    return failure === "transcription_incomplete"
+        ? t("transcriptionIncomplete")
+        : `${t("transcriptionFailed")} (${failure})`;
 }
 
 /**
@@ -92,6 +111,7 @@ export function beginFinalize({ id, pendingId, jobLabel } = {}) {
         phase: "finalizing",
         jobLabel: jobLabel ?? "",
         startedFromPendingId: pendingId ?? null,
+        failure: "",
     });
 }
 

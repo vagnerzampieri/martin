@@ -244,7 +244,7 @@ async fn transcribe_pending_recording(
 
     let id = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.insert_partial(&title, &language)?
+        store.insert_attempt(&title, &language, pending_id)?
     };
 
     let job = TranscriptionJob::new(
@@ -594,7 +594,7 @@ fn rename_transcription(
 ) -> Result<String, String> {
     let title = checked_title(&title)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    store.update_title(id, &title)?;
+    store.rename(id, &title)?;
     Ok(title)
 }
 

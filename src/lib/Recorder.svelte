@@ -5,7 +5,7 @@
     import { onMount } from "svelte";
     import { t, locale } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
-    import { finalizeProgress, beginFinalize } from "./finalizeProgress.js";
+    import { finalizeProgress, beginFinalize, resetFinalize } from "./finalizeProgress.js";
     import { dictation } from "./dictationSession.js";
     import { transcribeBlockedKey } from "./transcribeBlock.js";
     import { recordingState, beginRecord, endRecord } from "./recordingState.js";
@@ -30,12 +30,6 @@
         }
     }
 
-    /** @param {Event} e */
-    function handleFinalizeError(e) {
-        const detail = /** @type {CustomEvent<string>} */ (e).detail;
-        error = detail ?? "Transcription error";
-    }
-
     onMount(async () => {
         try {
             previewOn = await invoke("get_live_preview");
@@ -47,10 +41,8 @@
 
     onMount(() => {
         window.addEventListener("finalize:complete", handleFinalizeComplete);
-        window.addEventListener("finalize:error", handleFinalizeError);
         return () => {
             window.removeEventListener("finalize:complete", handleFinalizeComplete);
-            window.removeEventListener("finalize:error", handleFinalizeError);
         };
     });
 
@@ -177,14 +169,7 @@
         } catch (e) {
             error = String(e);
             // Roll back the optimistic store flip.
-            finalizeProgress.set({
-                id: null,
-                percent: 0,
-                liveText: "",
-                phase: "idle",
-                jobLabel: "",
-                startedFromPendingId: null,
-            });
+            resetFinalize();
         }
     }
 

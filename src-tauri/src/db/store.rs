@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::audio::activity::SpeakerActivity;
 use crate::transcribe::segment::{Segment, Speaker};
 
+mod attempts;
 mod chat;
 mod live_preview;
 mod prompt_templates;
@@ -144,6 +145,7 @@ impl Store {
         )
         .map_err(|e| format!("Failed to create transcription_segments table: {}", e))?;
 
+        attempts::ensure_columns(&conn)?;
         ensure_search_index(&conn)?;
         prompt_templates::ensure_table(&conn)?;
         chat::ensure_table(&conn)?;
@@ -162,14 +164,36 @@ impl Store {
         duration_secs: f64,
         segments: &[Segment],
     ) -> Result<(), String> {
+        self.write_result(id, text, duration_secs, segments, "complete")
+    }
+
+    /// Like `complete_with_segments`, for a transcription that stopped early.
+    pub fn keep_partial_with_segments(
+        &self,
+        id: i64,
+        text: &str,
+        duration_secs: f64,
+        segments: &[Segment],
+    ) -> Result<(), String> {
+        self.write_result(id, text, duration_secs, segments, "partial")
+    }
+
+    fn write_result(
+        &self,
+        id: i64,
+        text: &str,
+        duration_secs: f64,
+        segments: &[Segment],
+        status: &str,
+    ) -> Result<(), String> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("Failed to start transaction: {}", e))?;
         let affected = tx
             .execute(
-                "UPDATE transcriptions SET text = ?1, duration_secs = ?2, status = 'complete' WHERE id = ?3",
-                params![text, duration_secs, id],
+                "UPDATE transcriptions SET text = ?1, duration_secs = ?2, status = ?4 WHERE id = ?3",
+                params![text, duration_secs, id, status],
             )
             .map_err(|e| format!("Failed to complete transcription: {}", e))?;
         if affected == 0 {
