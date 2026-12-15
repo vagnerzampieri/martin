@@ -2,14 +2,19 @@
     import { logError, logInfo } from "./log.js";
     import { invoke } from "@tauri-apps/api/core";
     import { open } from "@tauri-apps/plugin-dialog";
-    import { onMount, onDestroy } from "svelte";
+    import { onMount } from "svelte";
     import { t, locale } from "./i18n.js";
     import { formatDate, formatDuration } from "./format.js";
     import { finalizeProgress, beginFinalize } from "./finalizeProgress.js";
+    import { dictation } from "./dictationSession.js";
+    import { transcribeBlockedKey } from "./transcribeBlock.js";
     import { recordingState, beginRecord, endRecord } from "./recordingState.js";
     import { livePreview, emptyPreview, endRun } from "./livePreview.js";
     import LivePreview from "./LivePreview.svelte";
 
+    let transcribeBlocked = $derived(
+        transcribeBlockedKey($finalizeProgress.phase, $dictation.phase),
+    );
     let processing = $state(false);
     let importing = $state(false);
     let error = $state("");
@@ -38,13 +43,15 @@
             logError("livePreview", e);
         }
         await loadPending();
-        window.addEventListener("finalize:complete", handleFinalizeComplete);
-        window.addEventListener("finalize:error", handleFinalizeError);
     });
 
-    onDestroy(() => {
-        window.removeEventListener("finalize:complete", handleFinalizeComplete);
-        window.removeEventListener("finalize:error", handleFinalizeError);
+    onMount(() => {
+        window.addEventListener("finalize:complete", handleFinalizeComplete);
+        window.addEventListener("finalize:error", handleFinalizeError);
+        return () => {
+            window.removeEventListener("finalize:complete", handleFinalizeComplete);
+            window.removeEventListener("finalize:error", handleFinalizeError);
+        };
     });
 
     async function loadPending() {
@@ -256,9 +263,9 @@
                             <button
                                 class="btn-transcribe"
                                 onclick={() => transcribePending(pending.id)}
-                                disabled={$finalizeProgress.phase !== "idle"}
-                                aria-disabled={$finalizeProgress.phase !== "idle"}
-                                title={$finalizeProgress.phase !== "idle" ? t("transcribeBusy") : ""}
+                                disabled={transcribeBlocked !== null}
+                                aria-disabled={transcribeBlocked !== null}
+                                title={transcribeBlocked ? t(transcribeBlocked) : ""}
                             >
                                 {t("transcribe")}
                             </button>
