@@ -61,7 +61,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Smart capitalization** — sentences are capitalized automatically and punctuation spacing is normalized
 - **Silence-aware** — skips whisper passes during silence to save CPU
 - **Continuous auto-save** — the transcript is saved every 5 seconds, so a crash loses only the last few seconds of text
-- **Audio kept only as a safety net** — the raw mic audio is written to `~/.local/share/com.nuuvem.martin/` while you dictate and deleted once the text is saved. If the app crashes or the transcription fails, the WAV stays until you delete the dictation from the history; if no text had been saved yet, it is deleted the next time martin opens
+- **Audio kept only as a safety net** — the raw mic audio is written to `~/.local/share/com.nuuvem.martin/` while you dictate and deleted once the text is saved. If the app crashes or part of the dictation could not be transcribed, the WAV stays until you delete the dictation from the history
 - **Global dictation** — hold Ctrl+Alt+Space in any app, speak, release, and the text is pasted where the cursor is (see [Global dictation](#global-dictation))
 
 ### General
@@ -77,7 +77,7 @@ The interface follows the system language, Portuguese or English. The content be
 - **Chat with a transcription** — ask free-form questions about a transcription ("what was decided about X?", "list every deadline") and get answers from the same AI backend; the conversation is kept per transcription and can be cleared
 - **Prompt templates** — choose what the summary produces (meeting summary, class notes, action items, or your own prompts) and redo a summary with another template
 - **Titles** — rename any transcription from its view; optionally, turn on "Generate titles automatically" in the AI settings and the chosen backend titles each finished transcription from its first 3000 characters (off by default, since with Claude that text leaves your computer)
-- **Privacy first** — transcription runs locally and the data stays in a local SQLite database. The audio of recordings and dictations is deleted once the text is saved. With Claude as the AI backend, the transcript text goes to the cloud for summaries, questions and automatic titles; with Ollama it stays on your machine
+- **Privacy first** — transcription runs locally and the data stays in a local SQLite database. The audio of recordings and dictations is deleted once the text is saved. Dictations made with version 0.7.0 or earlier keep theirs until you delete them from the history. With Claude as the AI backend, the transcript text goes to the cloud for summaries, questions and automatic titles; with Ollama it stays on your machine
 
 ## Requirements
 
@@ -239,7 +239,7 @@ Captures microphone audio via cpal and transcribes in real time:
 - The output passes through a text-normalization pipeline (voice command substitution → punctuation spacing → whitespace collapse → sentence capitalization) before being emitted
 - A pause of about 5 s commits the current text as a segment and inserts a paragraph break (`\n\n`) before the next segment
 - When the buffer exceeds 120 seconds, the current segment is committed (reusing the last transcription) and a new buffer starts
-- The mic audio is written to a WAV file in real time, so a crash does not lose it; the file is deleted once the final text is saved
+- The mic audio is written to a WAV file in real time, so a crash does not lose it; the file is deleted once all of it became text and the text is saved
 - The partial transcription row is created on `Start Dictation` and updated every ~5s during the session; on `Stop Dictation` the same row is finalized
 
 ## Whisper Models

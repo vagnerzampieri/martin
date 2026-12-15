@@ -6,11 +6,19 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::db::store::Store;
 
 const PREFIX: &str = "dictation_";
 const EXTENSION: &str = ".wav";
+
+/// Below this the audio of a dictation without text is not worth keeping.
+const MIN_AUDIO_TO_KEEP_SECS: u32 = 2;
+
+/// A running dictation touches its file every second. Another martin window
+/// may be recording it, so startup leaves files this recent alone.
+const IN_USE_WINDOW: Duration = Duration::from_secs(60);
 
 pub fn path_for(data_dir: &Path, started_at_ms: u128) -> PathBuf {
     data_dir.join(format!("{PREFIX}{started_at_ms}{EXTENSION}"))
@@ -68,7 +76,7 @@ pub fn delete_transcription(store: &Store, id: i64) -> Result<(), String> {
 }
 
 /// Deletes the dictation audio in `data_dir` that no transcription names and
-/// returns how many files went. Only safe before a dictation can start.
+/// returns how many files went.
 pub fn remove_orphans(store: &Store, data_dir: &Path) -> Result<usize, String> {
     // By name, so a moved data folder does not turn every file into an orphan.
     let kept: HashSet<OsString> = store
@@ -82,8 +90,40 @@ pub fn remove_orphans(store: &Store, data_dir: &Path) -> Result<usize, String> {
         .flatten()
         .filter(|entry| is_dictation_audio(&entry.file_name().to_string_lossy()))
         .filter(|entry| !kept.contains(&entry.file_name()))
+        .filter(|entry| !may_be_in_use(&entry.path()))
         .filter(|entry| remove(&entry.path()))
         .count())
+}
+
+/// Deletes the rows a killed or failed dictation left without any text, and
+/// returns how many went. A row stays while its audio is worth keeping, as
+/// that is then the only copy of what was said.
+pub fn sweep_empty_partials(store: &Store) -> Result<usize, String> {
+    let mut swept = 0;
+    for (id, audio_path) in store.empty_partials()? {
+        let keep = audio_path
+            .as_deref()
+            .map(Path::new)
+            .is_some_and(|path| may_be_in_use(path) || has_audio(path));
+        if !keep {
+            delete_transcription(store, id)?;
+            swept += 1;
+        }
+    }
+    Ok(swept)
+}
+
+fn has_audio(path: &Path) -> bool {
+    hound::WavReader::open(path)
+        .is_ok_and(|wav| wav.duration() >= MIN_AUDIO_TO_KEEP_SECS * wav.spec().sample_rate)
+}
+
+fn may_be_in_use(path: &Path) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    // A time in the future, after a clock change, also counts as recent.
+    modified.elapsed().map_or(true, |age| age < IN_USE_WINDOW)
 }
 
 fn is_dictation_audio(file_name: &str) -> bool {
@@ -210,13 +250,76 @@ mod tests {
             .map(|name| dir.path().join(name));
         for path in others.iter().chain([&orphan]) {
             std::fs::write(path, b"audio").unwrap();
+            age(path);
         }
+        age(&kept);
 
         assert_eq!(remove_orphans(&store, dir.path()), Ok(1));
 
         assert!(!orphan.exists());
         assert!(kept.exists());
         assert!(others.iter().all(|path| path.exists()));
+    }
+
+    fn age(path: &Path) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * IN_USE_WINDOW)
+            .unwrap();
+    }
+
+    fn write_wav(path: &Path, seconds: u32) {
+        let writer = crate::audio::wav_writer::AudioWavWriter::new(path, 16_000, 1).unwrap();
+        if let Some(wav) = writer.writer_handle().lock().unwrap().as_mut() {
+            for _ in 0..seconds * 16_000 {
+                wav.write_sample(1i16).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn audio_another_window_may_be_recording_is_not_an_orphan() {
+        let (dir, store) = data_dir_with_store();
+        let path = path_for(dir.path(), 1);
+        std::fs::write(&path, b"audio").unwrap();
+
+        assert_eq!(remove_orphans(&store, dir.path()), Ok(0));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_failed_dictation_without_text_stays_while_it_has_audio() {
+        let (dir, store) = data_dir_with_store();
+        let (id, path) = dictation(&store, dir.path(), 1);
+        write_wav(&path, 3);
+        age(&path);
+
+        assert_eq!(sweep_empty_partials(&store), Ok(0));
+        assert!(store.get(id).is_ok());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn an_empty_dictation_without_usable_audio_is_swept_with_its_file() {
+        let (dir, store) = data_dir_with_store();
+        let (id, path) = dictation(&store, dir.path(), 1);
+        write_wav(&path, 1);
+        age(&path);
+        let without_audio = store.insert_partial("Reunião", "pt").unwrap();
+
+        assert_eq!(sweep_empty_partials(&store), Ok(2));
+        assert!(store.get(id).is_err());
+        assert!(store.get(without_audio).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_dictation_another_window_is_starting_is_not_swept() {
+        let (dir, store) = data_dir_with_store();
+        let (id, _path) = dictation(&store, dir.path(), 1);
+
+        assert_eq!(sweep_empty_partials(&store), Ok(0));
+        assert!(store.get(id).is_ok());
     }
 
     #[test]
@@ -226,6 +329,7 @@ mod tests {
         store
             .set_audio_path(id, "/old/home/martin/dictation_1.wav")
             .unwrap();
+        age(&path);
 
         assert_eq!(remove_orphans(&store, dir.path()), Ok(0));
         assert!(path.exists());

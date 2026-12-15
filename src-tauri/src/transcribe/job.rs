@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum JobKind {
-    Dictation,
+    /// `nothing_lost` is false when the live loop dropped audio it could not
+    /// transcribe.
+    Dictation { nothing_lost: bool },
     /// `activity` is how loud each track of the recording was, when both
     /// were mixed; it labels the segments You or Others.
     PendingFile {
@@ -77,6 +79,8 @@ pub struct Completion {
     pub final_text: String,
     pub duration_secs: f64,
     pub segments: Vec<Segment>,
+    /// False when whisper failed partway and this is only the text so far.
+    covers_all_audio: bool,
 }
 
 /// What one segment added to the text, separator included. The first piece
@@ -161,8 +165,9 @@ impl Accumulator {
         !self.text.trim().is_empty()
     }
 
-    fn into_completion(self, duration_secs: f64) -> Completion {
+    fn into_completion(self, duration_secs: f64, covers_all_audio: bool) -> Completion {
         Completion {
+            covers_all_audio,
             final_text: crate::postprocess::normalize(&self.text),
             duration_secs,
             segments: self.segments,
@@ -180,7 +185,7 @@ fn segments_to_store(kind: &JobKind, segments: &[Segment]) -> Vec<Segment> {
             ..
         } => crate::transcribe::speakers::label_segments(segments, activity),
         JobKind::PendingFile { activity: None, .. } => segments.to_vec(),
-        JobKind::Dictation => Vec::new(),
+        JobKind::Dictation { .. } => Vec::new(),
     }
 }
 
@@ -252,6 +257,7 @@ pub fn run_finalize_dictation(
                 final_text: committed_prefix,
                 duration_secs,
                 segments: Vec::new(),
+                covers_all_audio: true,
             })
         };
     }
@@ -331,8 +337,9 @@ pub fn run_finalize_dictation(
     // (deleting work the user actually got back).
     match result {
         Ok(_) => {
-            let completion =
-                take_accumulator(&accumulated, committed_prefix).into_completion(duration_secs);
+            let text_is_whole = !accumulated.is_poisoned();
+            let completion = take_accumulator(&accumulated, committed_prefix)
+                .into_completion(duration_secs, text_is_whole);
             log::info!(
                 "finalize id={} complete: {} chars",
                 id,
@@ -361,7 +368,7 @@ pub fn run_finalize_dictation(
                     e,
                     fallback.text.trim().len()
                 );
-                FinalizeOutcome::Complete(fallback.into_completion(duration_secs))
+                FinalizeOutcome::Complete(fallback.into_completion(duration_secs, false))
             }
         }
     }
@@ -473,7 +480,13 @@ fn save_completion(
     }
 
     match &job.kind {
-        JobKind::Dictation => dictation_audio::discard(store, job.id),
+        JobKind::Dictation { nothing_lost } if *nothing_lost && completion.covers_all_audio => {
+            dictation_audio::discard(store, job.id)
+        }
+        JobKind::Dictation { .. } => log::warn!(
+            "dictation id={}: part of it was not transcribed; audio kept",
+            job.id
+        ),
         JobKind::PendingFile {
             wav_path,
             pending_id,
@@ -557,7 +570,7 @@ mod tests {
 
     #[test]
     fn new_initializes_with_empty_text_and_unset_flag() {
-        let job = TranscriptionJob::new(7, JobKind::Dictation);
+        let job = TranscriptionJob::new(7, JobKind::Dictation { nothing_lost: true });
         assert_eq!(job.id, 7);
         assert_eq!(job.committed_text, "");
         assert!(!job.is_cancelled());
@@ -565,7 +578,7 @@ mod tests {
 
     #[test]
     fn cancel_sets_the_flag() {
-        let job = TranscriptionJob::new(1, JobKind::Dictation);
+        let job = TranscriptionJob::new(1, JobKind::Dictation { nothing_lost: true });
         assert!(!job.is_cancelled());
         job.cancel();
         assert!(job.is_cancelled());
@@ -665,7 +678,7 @@ mod tests {
         let mut acc = Accumulator::new("Antes".into());
 
         assert!(acc.add(timed(0, 900, "   ")).is_none());
-        assert!(acc.into_completion(1.0).segments.is_empty());
+        assert!(acc.into_completion(1.0, true).segments.is_empty());
     }
 
     #[test]
@@ -674,7 +687,7 @@ mod tests {
         acc.add(timed(0, 1500, " olá vírgula tudo bem"));
         acc.add(timed(1500, 3000, " como vai ponto de interrogação"));
 
-        let completion = acc.into_completion(3.0);
+        let completion = acc.into_completion(3.0, true);
 
         assert_eq!(completion.final_text, "Olá, tudo bem como vai?");
         assert_eq!(completion.duration_secs, 3.0);
@@ -693,7 +706,7 @@ mod tests {
 
         acc.add(timed(0, 900, " ..."));
 
-        assert!(acc.into_completion(1.0).segments.is_empty());
+        assert!(acc.into_completion(1.0, true).segments.is_empty());
     }
 
     fn pending_file_job(store: &Store, id: i64) -> (TranscriptionJob, tempfile::TempPath, i64) {
@@ -725,6 +738,7 @@ mod tests {
             final_text: "Olá.".into(),
             duration_secs: 1.0,
             segments: vec![seg("Olá.")],
+            covers_all_audio: true,
         }
     }
 
@@ -744,6 +758,7 @@ mod tests {
 
     fn two_speaker_completion() -> Completion {
         Completion {
+            covers_all_audio: true,
             final_text: "Oi. Olá.".into(),
             duration_secs: 1.0,
             segments: vec![timed(0, 0, "Oi."), timed(100, 100, "Olá.")],
@@ -814,7 +829,7 @@ mod tests {
         let db = tempfile::NamedTempFile::new().unwrap();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Ditado", "pt").unwrap();
-        let job = TranscriptionJob::new(id, JobKind::Dictation);
+        let job = TranscriptionJob::new(id, JobKind::Dictation { nothing_lost: true });
 
         save_completion(&store, &job, &completion()).unwrap();
 
@@ -827,7 +842,10 @@ mod tests {
         std::fs::write(&wav, b"audio").unwrap();
         let id = store.insert_partial("Ditado", "pt").unwrap();
         store.set_audio_path(id, &wav.to_string_lossy()).unwrap();
-        (TranscriptionJob::new(id, JobKind::Dictation), wav)
+        (
+            TranscriptionJob::new(id, JobKind::Dictation { nothing_lost: true }),
+            wav,
+        )
     }
 
     #[test]
@@ -840,6 +858,25 @@ mod tests {
 
         assert!(!wav.exists());
         assert_eq!(store.get(job.id).unwrap().audio_path, None);
+    }
+
+    #[test]
+    fn a_dictation_saved_with_missing_text_keeps_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(&dir.path().join("martin.db")).unwrap();
+        for (nothing_lost, covers_all_audio) in [(false, true), (true, false)] {
+            let (mut job, wav) = dictation_with_audio(&store, dir.path());
+            job.kind = JobKind::Dictation { nothing_lost };
+            let completion = Completion {
+                covers_all_audio,
+                ..completion()
+            };
+
+            save_completion(&store, &job, &completion).unwrap();
+
+            assert!(wav.exists());
+            assert!(store.get(job.id).unwrap().audio_path.is_some());
+        }
     }
 
     #[test]

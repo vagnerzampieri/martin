@@ -55,6 +55,7 @@ pub struct DictationSession {
     /// the last successful whisper pass. Reset to 0 after a rollover clears
     /// the buffer. Read by `stop_dictation` to compute the un-transcribed tail.
     last_transcribed_raw_len: Arc<AtomicUsize>,
+    nothing_lost: Arc<AtomicBool>,
     /// True when a paragraph rollover happened but the next emission has not
     /// yet consumed the break. Read by `stop_dictation` so the finalize tail
     /// uses a paragraph separator instead of a single space.
@@ -62,6 +63,42 @@ pub struct DictationSession {
     worker: Option<JoinHandle<()>>,
     level_worker: Option<JoinHandle<()>>,
     wav_writer: Option<AudioWavWriter>,
+}
+
+/// Which of the audio captured so far became text. The WAV is the only copy
+/// of whatever did not, so it may go only when nothing was lost.
+struct Coverage {
+    /// Raw samples of the current buffer covered by the last good pass. Stop
+    /// transcribes the rest, so audio whose pass failed gets another try.
+    transcribed_len: Arc<AtomicUsize>,
+    last_pass_failed: bool,
+    lost: bool,
+}
+
+impl Coverage {
+    fn new(transcribed_len: Arc<AtomicUsize>) -> Self {
+        Self {
+            transcribed_len,
+            last_pass_failed: false,
+            lost: false,
+        }
+    }
+
+    fn pass_succeeded(&mut self, buffer_len: usize) {
+        self.last_pass_failed = false;
+        self.transcribed_len.store(buffer_len, Ordering::Release);
+    }
+
+    fn pass_failed(&mut self) {
+        self.last_pass_failed = true;
+    }
+
+    /// The buffer was emptied right after a pass over all of it.
+    fn buffer_cleared(&mut self) {
+        self.lost |= self.last_pass_failed;
+        self.last_pass_failed = false;
+        self.transcribed_len.store(0, Ordering::Release);
+    }
 }
 
 /// What the microphone callback writes to.
@@ -113,6 +150,7 @@ impl DictationSession {
             last_peak_bits: Arc::new(AtomicU32::new(0)),
             state: Arc::new(AtomicU8::new(STATE_LISTENING)),
             last_transcribed_raw_len: Arc::new(AtomicUsize::new(0)),
+            nothing_lost: Arc::new(AtomicBool::new(false)),
             pending_paragraph_break_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
             level_worker: None,
@@ -191,6 +229,12 @@ impl DictationSession {
 
     pub fn last_transcribed_raw_len(&self) -> Arc<AtomicUsize> {
         self.last_transcribed_raw_len.clone()
+    }
+
+    /// True once the loop ended with every sample either transcribed or handed
+    /// over by `take_final_audio`. Read it after `stop_and_join`.
+    pub fn nothing_lost(&self) -> Arc<AtomicBool> {
+        self.nothing_lost.clone()
     }
 
     pub fn pending_paragraph_break_flag(&self) -> Arc<AtomicBool> {
@@ -286,6 +330,7 @@ pub fn run_transcription_loop(
     final_audio_out: Arc<Mutex<Vec<f32>>>,
     state: Arc<AtomicU8>,
     last_transcribed_raw_len_atom: Arc<AtomicUsize>,
+    nothing_lost_out: Arc<AtomicBool>,
     pending_paragraph_break_atom: Arc<AtomicBool>,
     transcriber: &Transcriber,
     language: &str,
@@ -299,6 +344,7 @@ pub fn run_transcription_loop(
     let mut committed_segments: Vec<String> = Vec::new();
     let mut accumulated_raw: Vec<f32> = Vec::new();
     let mut last_transcribed_len: usize = 0;
+    let mut coverage = Coverage::new(last_transcribed_raw_len_atom);
     let mut consecutive_silent_polls: u32 = 0;
     let mut pending_paragraph_break: bool = false;
     let mut last_persist = std::time::Instant::now();
@@ -347,9 +393,14 @@ pub fn run_transcription_loop(
             // appears between paragraphs, not before an empty next chunk.
             if consecutive_silent_polls == PARAGRAPH_PAUSE_POLLS && !accumulated_raw.is_empty() {
                 let mono_16k = convert_to_mono_16k(&accumulated_raw, channels, source_rate);
-                if let Ok(text) =
-                    transcriber.transcribe_samples(&mono_16k, language, initial_prompt.as_deref())
-                {
+                let pass =
+                    transcriber.transcribe_samples(&mono_16k, language, initial_prompt.as_deref());
+                if let Err(e) = &pass {
+                    log::warn!("Dictation transcription error at a pause: {}", e);
+                    coverage.pass_failed();
+                }
+                if let Ok(text) = pass {
+                    coverage.pass_succeeded(accumulated_raw.len());
                     let text = text.trim().to_string();
                     if !text.is_empty() {
                         committed_segments.push(text.clone());
@@ -374,7 +425,7 @@ pub fn run_transcription_loop(
                 }
                 accumulated_raw.clear();
                 last_transcribed_len = 0;
-                last_transcribed_raw_len_atom.store(0, Ordering::Release);
+                coverage.buffer_cleared();
             }
         } else if !chunk_is_silent && state.load(Ordering::Acquire) == STATE_PAUSED {
             state.store(STATE_LISTENING, Ordering::Release);
@@ -394,14 +445,17 @@ pub fn run_transcription_loop(
 
         let mono_16k = convert_to_mono_16k(&accumulated_raw, channels, source_rate);
         last_transcribed_len = accumulated_raw.len();
-        last_transcribed_raw_len_atom.store(last_transcribed_len, Ordering::Release);
 
         state.store(STATE_PROCESSING, Ordering::Release);
         let pass_text =
             match transcriber.transcribe_samples(&mono_16k, language, initial_prompt.as_deref()) {
-                Ok(text) => text.trim().to_string(),
+                Ok(text) => {
+                    coverage.pass_succeeded(last_transcribed_len);
+                    text.trim().to_string()
+                }
                 Err(e) => {
                     log::warn!("Dictation transcription error: {}", e);
+                    coverage.pass_failed();
                     String::new()
                 }
             };
@@ -468,7 +522,7 @@ pub fn run_transcription_loop(
             }
             accumulated_raw.clear();
             last_transcribed_len = 0;
-            last_transcribed_raw_len_atom.store(0, Ordering::Release);
+            coverage.buffer_cleared();
         }
     }
 
@@ -479,6 +533,8 @@ pub fn run_transcription_loop(
 
     if let Ok(mut sink) = final_audio_out.lock() {
         *sink = accumulated_raw;
+        // Last, so a panic anywhere above leaves it false.
+        nothing_lost_out.store(!coverage.lost, Ordering::Release);
     }
 }
 
@@ -532,6 +588,43 @@ mod tests {
         sinks.write(MicSamples::I16(&[0, i16::MAX]));
         assert_eq!(peak_of(&sinks), 1.0);
         assert_eq!(*sinks.buffer.lock().unwrap(), [0.1, -0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn audio_of_a_failed_pass_is_left_for_the_final_one() {
+        let transcribed_len = Arc::new(AtomicUsize::new(0));
+        let mut coverage = Coverage::new(transcribed_len.clone());
+
+        coverage.pass_succeeded(100);
+        coverage.pass_failed();
+
+        assert_eq!(transcribed_len.load(Ordering::Acquire), 100);
+        assert!(!coverage.lost);
+    }
+
+    #[test]
+    fn clearing_audio_whose_pass_failed_loses_it() {
+        let mut coverage = Coverage::new(Arc::default());
+
+        coverage.pass_failed();
+        coverage.buffer_cleared();
+        coverage.pass_succeeded(50);
+        coverage.buffer_cleared();
+
+        assert!(coverage.lost, "a later good pass does not bring it back");
+    }
+
+    #[test]
+    fn clearing_transcribed_audio_loses_nothing() {
+        let transcribed_len = Arc::new(AtomicUsize::new(0));
+        let mut coverage = Coverage::new(transcribed_len.clone());
+
+        coverage.pass_failed();
+        coverage.pass_succeeded(100);
+        coverage.buffer_cleared();
+
+        assert!(!coverage.lost);
+        assert_eq!(transcribed_len.load(Ordering::Acquire), 0);
     }
 
     #[test]

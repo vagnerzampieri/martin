@@ -14,11 +14,14 @@ Every in-app dictation writes `dictation_<ms>.wav` and nothing ever deletes it. 
 
 ## Behavior
 
-- Dictation saved as complete: the file is deleted and `audio_path` cleared.
+- Dictation saved as complete with all its audio transcribed: the file is deleted and `audio_path` cleared.
+- Any part of it not transcribed (a failed pass whose audio was dropped, a failed final pass, a panic): the text is saved as before, but the file and `audio_path` stay. Audio of a failed live pass that is still in the buffer is transcribed again on stop.
 - Dictation failed or app crashed: file and `audio_path` stay.
 - While recording, the WAV header is updated once a second. Otherwise the file left by a crash says it has no samples and opens as empty.
 - Row deleted from the History, or dictation cancelled while finalizing: the row goes first, then the file.
 - Dictation that fails to start: its file is deleted.
+- Startup sweeps a partial row without text only if its audio is shorter than 2 s or missing. Otherwise the audio is the only copy, so the row stays in the History.
+- Startup never touches a file modified in the last minute: another martin window may be recording it.
 - Startup, after the empty-partial sweep: `dictation_*.wav` files in the data folder that no row names are deleted. This removes files left by earlier versions.
 - Completed dictations from earlier versions keep their audio until deleted, because the README promised it.
 - A missing file counts as deleted. Any other failure is logged and never blocks the user's action; the startup sweep retries files that lost their row.

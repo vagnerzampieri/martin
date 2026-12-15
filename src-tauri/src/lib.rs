@@ -858,6 +858,7 @@ async fn start_dictation(
 
     let state_for_loop = session.state();
     let last_transcribed_atom_for_loop = session.last_transcribed_raw_len();
+    let nothing_lost_for_loop = session.nothing_lost();
     let pending_paragraph_atom_for_loop = session.pending_paragraph_break_flag();
     let store_for_loop = state.store.clone();
     let now = std::time::SystemTime::now()
@@ -883,6 +884,7 @@ async fn start_dictation(
             final_audio_out,
             state_for_loop,
             last_transcribed_atom_for_loop,
+            nothing_lost_for_loop,
             pending_paragraph_atom_for_loop,
             &transcriber,
             &language_owned,
@@ -937,15 +939,19 @@ async fn stop_dictation(
     let source_rate = session.source_rate();
     let channels = session.channels();
 
-    // Snapshot atomics before the session is joined+taken.
+    session.stop_and_join();
+
+    // Read only after the join: the pass running when the user stopped may
+    // still move these, and an older length would not match the final audio.
     let last_transcribed_raw_len = session
         .last_transcribed_raw_len()
         .load(std::sync::atomic::Ordering::Acquire);
     let pending_paragraph_break = session
         .pending_paragraph_break_flag()
         .load(std::sync::atomic::Ordering::Acquire);
-
-    session.stop_and_join();
+    let nothing_lost = session
+        .nothing_lost()
+        .load(std::sync::atomic::Ordering::Acquire);
 
     // After join: raw audio (device rate, multi-channel) is in final_audio.
     // The un-transcribed tail is the slice after `last_transcribed_raw_len`.
@@ -1012,7 +1018,14 @@ async fn stop_dictation(
             let store = state.store.lock().map_err(|e| e.to_string())?;
             store.update_text(id, &final_text, duration_secs)?;
             store.mark_complete(id)?;
-            dictation_audio::discard(&store, id);
+            if nothing_lost {
+                dictation_audio::discard(&store, id);
+            } else {
+                log::warn!(
+                    "dictation id={}: part of it was not transcribed; audio kept",
+                    id
+                );
+            }
             store.get(id)?
         };
 
@@ -1052,7 +1065,7 @@ async fn stop_dictation(
         format!("{} ", last_full_trimmed)
     };
 
-    let mut job = TranscriptionJob::new(id, JobKind::Dictation);
+    let mut job = TranscriptionJob::new(id, JobKind::Dictation { nothing_lost });
     job.committed_text = committed_prefix;
     let job_id = job.id;
     let samples = tail_samples;
@@ -1195,8 +1208,7 @@ pub fn run() {
 
             let store = Store::new(&db_path).expect("Failed to initialize database");
 
-            let swept = store
-                .delete_empty_partials()
+            let swept = dictation_audio::sweep_empty_partials(&store)
                 .expect("Failed to sweep empty partials on startup");
             if swept > 0 {
                 log::info!("startup: swept {} empty partial transcription(s)", swept);

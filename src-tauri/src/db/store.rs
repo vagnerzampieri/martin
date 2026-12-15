@@ -300,18 +300,18 @@ impl Store {
         Ok(())
     }
 
-    /// Removes partial rows that have no text and no duration — these can only
-    /// come from a force-kill that happened before the first segment callback
-    /// fired. Returns the number of rows deleted.
-    pub fn delete_empty_partials(&self) -> Result<usize, String> {
-        let affected = self
+    /// Partial rows that have no text and no duration, with their audio: the
+    /// app was killed, or the transcription failed, before any text was saved.
+    pub fn empty_partials(&self) -> Result<Vec<(i64, Option<String>)>, String> {
+        let mut stmt = self
             .conn
-            .execute(
-                "DELETE FROM transcriptions WHERE status = 'partial' AND text = '' AND duration_secs = 0.0",
-                [],
-            )
-            .map_err(|e| format!("Failed to sweep empty partials: {}", e))?;
-        Ok(affected)
+            .prepare("SELECT id, audio_path FROM transcriptions WHERE status = 'partial' AND text = '' AND duration_secs = 0.0")
+            .map_err(|e| format!("Failed to prepare query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("Failed to query: {}", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read row: {}", e))
     }
 
     pub fn clear_audio_path(&self, id: i64) -> Result<(), String> {
@@ -1069,22 +1069,17 @@ mod tests {
     }
 
     #[test]
-    fn delete_empty_partials_removes_only_empty_partials() {
+    fn empty_partials_skips_rows_with_text_and_complete_ones() {
         let (store, _temp_file) = create_temp_store();
 
-        let kept_complete = store.save("c", "x", "pt", 1.0).expect("save");
+        store.save("c", "x", "pt", 1.0).expect("save");
         let kept_partial_with_text = store.insert_partial("p1", "pt").expect("insert");
         store
             .update_text(kept_partial_with_text, "some text", 5.0)
             .expect("update");
-        let removed_id = store.insert_partial("ghost", "pt").expect("insert");
+        let ghost = store.insert_partial("ghost", "pt").expect("insert");
 
-        let removed = store.delete_empty_partials().expect("sweep");
-        assert_eq!(removed, 1, "only the empty partial should be deleted");
-
-        assert!(store.get(kept_complete).is_ok());
-        assert!(store.get(kept_partial_with_text).is_ok());
-        assert!(store.get(removed_id).is_err());
+        assert_eq!(store.empty_partials(), Ok(vec![(ghost, None)]));
     }
 
     #[test]
