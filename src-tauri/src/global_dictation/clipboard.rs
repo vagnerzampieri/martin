@@ -22,18 +22,20 @@ pub trait PasteKey {
 
 #[derive(Debug, PartialEq)]
 pub enum Delivery {
-    Pasted,
-    CopiedOnly { reason: String },
+    /// The paste key was sent. The focused app may still be reading the
+    /// clipboard, so restore only `RESTORE_DELAY_MS` later.
+    Pasted(PendingRestore),
+    CopiedOnly {
+        reason: String,
+    },
 }
 
-/// Puts `text` on the clipboard and primary selection, presses paste, then
-/// restores each selection's previous text unless the user changed it in
-/// the meantime.
+/// Puts `text` on the clipboard and primary selection and presses paste.
+/// The caller restores the previous texts once the paste had time to land.
 pub fn deliver(
     text: &str,
     clipboard: &mut dyn Clipboard,
     key: Option<&dyn PasteKey>,
-    wait: &dyn Fn(u64),
 ) -> Result<Delivery, String> {
     let previous = Previous {
         clipboard: clipboard.read_text(Selection::Clipboard),
@@ -47,12 +49,35 @@ pub fn deliver(
     if let Err(reason) = key.send() {
         return Ok(copied_only(&reason));
     }
-
-    wait(RESTORE_DELAY_MS);
-    restore(clipboard, previous, text);
-    Ok(Delivery::Pasted)
+    Ok(Delivery::Pasted(PendingRestore {
+        previous,
+        dictated: text.to_string(),
+    }))
 }
 
+/// What the selections held before a paste.
+#[derive(PartialEq)]
+pub struct PendingRestore {
+    previous: Previous,
+    dictated: String,
+}
+
+/// Clipboard and dictated text must not reach a log through `{:?}`.
+impl std::fmt::Debug for PendingRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingRestore")
+    }
+}
+
+impl PendingRestore {
+    /// Gives each selection its previous text back, unless the user changed
+    /// it since the paste.
+    pub fn restore(self, clipboard: &mut dyn Clipboard) {
+        restore(clipboard, self.previous, &self.dictated);
+    }
+}
+
+#[derive(PartialEq)]
 struct Previous {
     clipboard: Option<String>,
     primary: Option<String>,
@@ -271,18 +296,20 @@ mod tests {
     use super::fakes::{FakeClipboard, FakeKey};
     use super::*;
 
-    fn no_wait(_: u64) {}
+    /// Pastes `text`, lets `meanwhile` happen, then restores.
+    fn paste_and_restore(text: &str, clipboard: &mut FakeClipboard, meanwhile: impl Fn()) {
+        let pending = match deliver(text, clipboard, Some(&FakeKey::default())) {
+            Ok(Delivery::Pasted(pending)) => pending,
+            other => panic!("not pasted: {other:?}"),
+        };
+        meanwhile();
+        pending.restore(clipboard);
+    }
 
     #[test]
     fn pasted_text_restores_previous_clipboard() {
         let mut clipboard = FakeClipboard::with_content("old");
-        let result = deliver(
-            "novo ação",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &no_wait,
-        );
-        assert_eq!(result, Ok(Delivery::Pasted));
+        paste_and_restore("novo ação", &mut clipboard, || {});
         assert_eq!(clipboard.content(), Some("old".to_string()));
         assert_eq!(clipboard.writes(), vec!["novo ação", "old"]);
     }
@@ -291,24 +318,29 @@ mod tests {
     fn restore_skipped_when_user_copied_during_delay() {
         let mut clipboard = FakeClipboard::with_content("old");
         let shared = clipboard.clone();
-        let user_copies = move |_: u64| *shared.content.lock().unwrap() = Some("user copy".into());
-        let result = deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &user_copies,
-        );
-        assert_eq!(result, Ok(Delivery::Pasted));
+        let user_copies = move || *shared.content.lock().unwrap() = Some("user copy".into());
+        paste_and_restore("dictated", &mut clipboard, user_copies);
         assert_eq!(clipboard.content(), Some("user copy".to_string()));
     }
 
     #[test]
-    fn waits_restore_delay_after_paste() {
+    fn the_pasted_text_stays_until_the_restore() {
         let mut clipboard = FakeClipboard::with_content("old");
-        let waited = std::cell::Cell::new(0);
-        let record = |ms: u64| waited.set(ms);
-        deliver("x", &mut clipboard, Some(&FakeKey::default()), &record).unwrap();
-        assert_eq!(waited.get(), RESTORE_DELAY_MS);
+        let shared = clipboard.clone();
+        paste_and_restore("dictated", &mut clipboard, move || {
+            assert_eq!(shared.content(), Some("dictated".to_string()));
+        });
+        assert_eq!(clipboard.content(), Some("old".to_string()));
+    }
+
+    /// The previous clipboard can hold anything, a password included.
+    #[test]
+    fn debug_output_hides_the_clipboard_text() {
+        let mut clipboard = FakeClipboard::with_content("secret");
+        let delivery = deliver("dictated", &mut clipboard, Some(&FakeKey::default()));
+        let shown = format!("{delivery:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("dictated"), "{shown}");
     }
 
     #[test]
@@ -318,7 +350,7 @@ mod tests {
             fail: Some("portal denied".into()),
             ..Default::default()
         };
-        let result = deliver("dictated", &mut clipboard, Some(&key), &no_wait);
+        let result = deliver("dictated", &mut clipboard, Some(&key));
         assert_eq!(
             result,
             Ok(Delivery::CopiedOnly {
@@ -331,7 +363,7 @@ mod tests {
     #[test]
     fn missing_key_backend_leaves_text_in_clipboard() {
         let mut clipboard = FakeClipboard::with_content("old");
-        let result = deliver("dictated", &mut clipboard, None, &no_wait);
+        let result = deliver("dictated", &mut clipboard, None);
         assert_eq!(
             result,
             Ok(Delivery::CopiedOnly {
@@ -344,13 +376,7 @@ mod tests {
     #[test]
     fn empty_previous_clipboard_is_not_restored() {
         let mut clipboard = FakeClipboard::default();
-        let result = deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &no_wait,
-        );
-        assert_eq!(result, Ok(Delivery::Pasted));
+        paste_and_restore("dictated", &mut clipboard, || {});
         assert_eq!(clipboard.content(), Some("dictated".to_string()));
         assert_eq!(clipboard.writes(), vec!["dictated"]);
     }
@@ -361,12 +387,7 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let result = deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &no_wait,
-        );
+        let result = deliver("dictated", &mut clipboard, Some(&FakeKey::default()));
         assert!(result.is_err());
     }
 
@@ -376,7 +397,7 @@ mod tests {
             fail_write: true,
             ..Default::default()
         };
-        let result = deliver("olá mundo", &mut clipboard, None, &no_wait);
+        let result = deliver("olá mundo", &mut clipboard, None);
         let message = result.unwrap_err();
         assert!(message.contains("write failed"), "{message}");
         assert!(message.contains("olá mundo"), "{message}");
@@ -389,7 +410,7 @@ mod tests {
             ..Default::default()
         };
         let long = "é".repeat(LOST_TEXT_MAX_CHARS + 100);
-        let message = deliver(&long, &mut clipboard, None, &no_wait).unwrap_err();
+        let message = deliver(&long, &mut clipboard, None).unwrap_err();
         let kept = message.chars().filter(|c| *c == 'é').count();
         assert_eq!(kept, LOST_TEXT_MAX_CHARS);
         assert!(message.ends_with('…'), "{message}");
@@ -404,13 +425,7 @@ mod tests {
     #[test]
     fn each_selection_is_restored_to_its_own_previous_text() {
         let mut clipboard = with_selections("copied", "selected");
-        let result = deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &no_wait,
-        );
-        assert_eq!(result, Ok(Delivery::Pasted));
+        paste_and_restore("dictated", &mut clipboard, || {});
         assert_eq!(clipboard.content(), Some("copied".to_string()));
         assert_eq!(clipboard.primary(), Some("selected".to_string()));
     }
@@ -418,7 +433,7 @@ mod tests {
     #[test]
     fn dictated_text_is_written_to_the_primary_selection_too() {
         let mut clipboard = with_selections("copied", "selected");
-        deliver("dictated", &mut clipboard, None, &no_wait).unwrap();
+        deliver("dictated", &mut clipboard, None).unwrap();
         assert_eq!(clipboard.content(), Some("dictated".to_string()));
         assert_eq!(clipboard.primary(), Some("dictated".to_string()));
     }
@@ -427,15 +442,8 @@ mod tests {
     fn primary_is_not_restored_when_the_user_selected_text_meanwhile() {
         let mut clipboard = with_selections("copied", "selected");
         let shared = clipboard.clone();
-        let user_selects =
-            move |_: u64| *shared.primary.lock().unwrap() = Some("new selection".into());
-        deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &user_selects,
-        )
-        .unwrap();
+        let user_selects = move || *shared.primary.lock().unwrap() = Some("new selection".into());
+        paste_and_restore("dictated", &mut clipboard, user_selects);
         assert_eq!(clipboard.primary(), Some("new selection".to_string()));
         assert_eq!(clipboard.content(), Some("copied".to_string()));
     }
@@ -447,8 +455,8 @@ mod tests {
             ..with_selections("copied", "selected")
         };
         let key = FakeKey::default();
-        let result = deliver("dictated", &mut clipboard, Some(&key), &no_wait);
-        assert_eq!(result, Ok(Delivery::Pasted));
+        let result = deliver("dictated", &mut clipboard, Some(&key));
+        assert!(matches!(result, Ok(Delivery::Pasted(_))));
         assert_eq!(key.sent.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(clipboard.primary(), Some("selected".to_string()));
     }
@@ -459,13 +467,7 @@ mod tests {
             fail_write_after: Some(1),
             ..FakeClipboard::with_content("old")
         };
-        let result = deliver(
-            "dictated",
-            &mut clipboard,
-            Some(&FakeKey::default()),
-            &no_wait,
-        );
-        assert_eq!(result, Ok(Delivery::Pasted));
+        paste_and_restore("dictated", &mut clipboard, || {});
         assert_eq!(clipboard.content(), Some("dictated".to_string()));
     }
 }
