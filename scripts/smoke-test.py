@@ -37,10 +37,10 @@ def data_dir():
 
 
 def find_button(image):
-    """Centre of the largest button-coloured area as fractions of the image, or None.
+    """Centre of the Transcribe button as fractions of the image, or None.
 
-    Only the largest one: other things on the screen, such as icons in the
-    macOS Dock, can have the same colour.
+    It is the largest area of its colour and much wider than tall. Icons in the
+    macOS Dock can have the same colour, but they are square.
     """
     pixels = image.convert("RGB")
     width, height = pixels.size
@@ -62,6 +62,8 @@ def find_button(image):
     if len(largest) < MIN_BUTTON_PIXELS:
         return None
     xs, ys = zip(*largest)
+    if max(xs) - min(xs) < 2 * (max(ys) - min(ys)):
+        return None
     return (min(xs) + max(xs)) / 2 / width, (min(ys) + max(ys)) / 2 / height
 
 
