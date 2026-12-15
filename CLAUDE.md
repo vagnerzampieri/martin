@@ -15,7 +15,7 @@ Recording uses two sources mixed into one WAV:
 
 ### i18n
 
-UI strings live in `src/lib/i18n.js` — a plain JS translations object with `pt` and `en`. Locale detected from `navigator.language`. No library, no manual selector.
+UI strings live in `src/lib/i18n.js` — a plain JS translations object with `pt` and `en`. Locale detected from `navigator.language`. No library, no manual selector. Global dictation messages are the exception: they live in `src-tauri/src/global_dictation/error.rs`, because system notifications come from Rust.
 
 ## Core Philosophy
 

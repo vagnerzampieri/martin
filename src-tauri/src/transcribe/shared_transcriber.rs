@@ -192,10 +192,12 @@ pub struct GlobalTake<T> {
 }
 
 /// Waits with no limit: the samples are already recorded, and dropping them
-/// would lose the dictation.
+/// would lose the dictation. `on_wait` runs once, when an app job turns out
+/// to hold the model; the load started by the press does not count.
 pub fn claim_for_global<T>(
     slot: &Mutex<Option<T>>,
     marks: &Arc<HolderMarks>,
+    mut on_wait: impl FnMut(),
     mut sleep: impl FnMut(),
 ) -> Result<GlobalTake<T>, String> {
     let mut waited = false;
@@ -208,7 +210,11 @@ pub fn claim_for_global<T>(
                     waited,
                 })
             }
-            GlobalAttempt::Busy(holders) => waited |= holders.apps > 0,
+            GlobalAttempt::Busy(holders) if holders.apps > 0 && !waited => {
+                waited = true;
+                on_wait();
+            }
+            GlobalAttempt::Busy(_) => {}
         }
         sleep();
     }
@@ -310,7 +316,7 @@ mod tests {
     #[test]
     fn global_takes_the_cached_model_without_waiting() {
         let (slot, marks) = slot_with(Some("model"));
-        let taken = claim_for_global(&slot, &marks, || panic!("must not wait")).unwrap();
+        let taken = claim_for_global(&slot, &marks, || {}, || panic!("must not wait")).unwrap();
         assert_eq!(taken.cached, Some("model"));
         assert!(!taken.waited);
         assert_eq!(*slot.lock().unwrap(), None);
@@ -320,7 +326,7 @@ mod tests {
     #[test]
     fn global_loads_its_own_when_the_slot_is_empty_and_nobody_holds_it() {
         let (slot, marks) = slot_with(None);
-        let taken = claim_for_global(&slot, &marks, || panic!("must not wait")).unwrap();
+        let taken = claim_for_global(&slot, &marks, || {}, || panic!("must not wait")).unwrap();
         assert_eq!(taken.cached, None);
         assert!(!taken.waited);
     }
@@ -329,10 +335,15 @@ mod tests {
     fn waiting_for_an_app_job_marks_the_dictation_as_waited() {
         let (slot, marks) = slot_with(None);
         let mut app = Some(HolderMarks::claim_app(&marks));
-        let taken = claim_for_global(&slot, &marks, || {
-            put_back(&slot, "model");
-            app.take();
-        })
+        let taken = claim_for_global(
+            &slot,
+            &marks,
+            || {},
+            || {
+                put_back(&slot, "model");
+                app.take();
+            },
+        )
         .unwrap();
         assert_eq!(taken.cached, Some("model"));
         assert!(taken.waited);
@@ -342,13 +353,49 @@ mod tests {
     fn waiting_for_the_warmup_does_not_mark_the_dictation_as_waited() {
         let (slot, marks) = slot_with(None);
         let mut warmup = Some(HolderMarks::claim_global(&marks));
-        let taken = claim_for_global(&slot, &marks, || {
-            put_back(&slot, "model");
-            warmup.take();
-        })
+        let taken = claim_for_global(
+            &slot,
+            &marks,
+            || {},
+            || {
+                put_back(&slot, "model");
+                warmup.take();
+            },
+        )
         .unwrap();
         assert_eq!(taken.cached, Some("model"));
         assert!(!taken.waited);
+    }
+
+    #[test]
+    fn the_wait_is_reported_once_and_only_for_an_app_job() {
+        let (slot, marks) = slot_with(None);
+        let mut warmup = Some(HolderMarks::claim_global(&marks));
+        let mut app = None;
+        let mut sleeps = 0;
+        let mut reports = Vec::new();
+        let seen = std::cell::Cell::new(0);
+        claim_for_global(
+            &slot,
+            &marks,
+            || reports.push(seen.get()),
+            || {
+                sleeps += 1;
+                seen.set(sleeps);
+                match sleeps {
+                    3 => {
+                        warmup.take();
+                        app = Some(HolderMarks::claim_app(&marks));
+                    }
+                    6 => {
+                        app.take();
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(reports, [3]);
     }
 
     #[test]
@@ -357,13 +404,18 @@ mod tests {
         let mut app = Some(HolderMarks::claim_app(&marks));
         let mut sleeps = 0;
         // Well past the old ten-minute cap (3000 polls).
-        let taken = claim_for_global(&slot, &marks, || {
-            sleeps += 1;
-            if sleeps == 10_000 {
-                put_back(&slot, "model");
-                app.take();
-            }
-        })
+        let taken = claim_for_global(
+            &slot,
+            &marks,
+            || {},
+            || {
+                sleeps += 1;
+                if sleeps == 10_000 {
+                    put_back(&slot, "model");
+                    app.take();
+                }
+            },
+        )
         .unwrap();
         assert_eq!(taken.cached, Some("model"));
         assert_eq!(sleeps, 10_000);
@@ -372,7 +424,7 @@ mod tests {
     #[test]
     fn an_app_waits_while_global_dictation_has_the_model_out() {
         let (slot, marks) = slot_with(Some("model"));
-        let global = claim_for_global(&slot, &marks, || {}).unwrap();
+        let global = claim_for_global(&slot, &marks, || {}, || {}).unwrap();
         assert!(try_take_for_app(&slot, &marks).unwrap().is_none());
         put_back(&slot, global.cached.unwrap());
         drop(global.claim);

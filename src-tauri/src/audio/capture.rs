@@ -1,10 +1,10 @@
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, SampleFormat, Stream, StreamConfig};
+use cpal::Stream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::activity::SpeakerActivity;
+use super::mic_input::{MicInput, MicSamples};
 use super::mix::mix_wav_files;
 use super::preview_tap::PreviewTap;
 use super::system::SystemAudio;
@@ -89,6 +89,34 @@ struct StreamSinks {
     tap: PreviewTap,
 }
 
+impl StreamSinks {
+    /// After the first write error the recording is already broken, so the
+    /// rest is ignored and the stop reports it.
+    fn write(&self, samples: MicSamples<'_>) {
+        if self.error_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if self.write_wav(samples).is_err() {
+            self.error_flag.store(true, Ordering::Release);
+            return;
+        }
+        match samples {
+            MicSamples::I16(data) => self.tap.offer(data),
+            MicSamples::F32(data) => self.tap.offer_f32(data),
+        }
+    }
+
+    fn write_wav(&self, samples: MicSamples<'_>) -> Result<(), ()> {
+        let mut guard = self.writer.lock().map_err(|_| ())?;
+        if let Some(writer) = guard.as_mut() {
+            for sample in samples.iter_i16() {
+                writer.write_sample(sample).map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl AudioCapture {
     pub fn new(output_path: PathBuf) -> Self {
         let mic_path = output_path.with_extension("mic.wav");
@@ -122,36 +150,27 @@ impl AudioCapture {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        let host = cpal::default_host();
-
-        let mic_device = host
-            .default_input_device()
-            .ok_or("No input device available")?;
-
-        let mic_config = mic_device
-            .default_input_config()
-            .map_err(|e| format!("Failed to get input config: {}", e))?;
-
-        let sample_rate = mic_config.sample_rate().0;
-        let channels = mic_config.channels();
+        let mic = MicInput::open_default()?;
+        let sample_rate = mic.sample_rate();
+        let channels = mic.channels();
         self.sample_rate = sample_rate;
         self.channels = channels;
 
         let wav_writer = AudioWavWriter::new(&self.mic_path, sample_rate, channels)?;
 
-        let mic_stream = Self::build_input_stream(
-            &mic_device,
-            &mic_config.clone().into(),
-            mic_config.sample_format(),
-            StreamSinks {
-                writer: wav_writer.writer_handle(),
-                error_flag: self.write_error.clone(),
-                tap: self.preview_tap.clone(),
+        let sinks = StreamSinks {
+            writer: wav_writer.writer_handle(),
+            error_flag: self.write_error.clone(),
+            tap: self.preview_tap.clone(),
+        };
+        let stream_error_flag = self.write_error.clone();
+        let mic_stream = mic.start(
+            move |samples| sinks.write(samples),
+            move |err| {
+                log::error!("Audio stream error: {}", err);
+                stream_error_flag.store(true, Ordering::Release);
             },
         )?;
-        mic_stream
-            .play()
-            .map_err(|e| format!("Failed to play mic stream: {}", e))?;
         self.streams.push(mic_stream);
         self.wav_writer = Some(wav_writer);
 
@@ -189,79 +208,60 @@ impl AudioCapture {
             system_audio: self.system_audio.take(),
         })
     }
+}
 
-    fn build_input_stream(
-        device: &Device,
-        config: &StreamConfig,
-        sample_format: SampleFormat,
-        sinks: StreamSinks,
-    ) -> Result<Stream, String> {
-        let StreamSinks {
-            writer,
-            error_flag,
-            tap,
-        } = sinks;
-        let tap_i16 = tap.clone();
-        let tap_f32 = tap;
-        let stream_error_flag = error_flag.clone();
-        let err_callback = move |err: cpal::StreamError| {
-            log::error!("Audio stream error: {}", err);
-            stream_error_flag.store(true, Ordering::Release);
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+
+    /// What ends up in the WAV and in an enabled tap.
+    fn written_by(name: &str, samples: MicSamples<'_>) -> (Vec<i16>, Vec<i16>) {
+        let path =
+            std::env::temp_dir().join(format!("martin_sink_{}_{}.wav", name, std::process::id()));
+        let wav = AudioWavWriter::new(&path, 16_000, 1).unwrap();
+        let tap = PreviewTap::default();
+        tap.enable();
+        let sinks = StreamSinks {
+            writer: wav.writer_handle(),
+            error_flag: Arc::default(),
+            tap: tap.clone(),
         };
+        sinks.write(samples);
+        wav.finalize().unwrap();
+        let stored = hound::WavReader::open(&path)
+            .unwrap()
+            .into_samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        (stored, tap.take())
+    }
 
-        match sample_format {
-            SampleFormat::I16 => device
-                .build_input_stream(
-                    config,
-                    move |data: &[i16], _| {
-                        if error_flag.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let Ok(mut guard) = writer.lock() else {
-                            error_flag.store(true, Ordering::Release);
-                            return;
-                        };
-                        if let Some(ref mut w) = *guard {
-                            for &sample in data {
-                                if w.write_sample(sample).is_err() {
-                                    error_flag.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
-                        }
-                        tap_i16.offer(data);
-                    },
-                    err_callback,
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e)),
-            SampleFormat::F32 => device
-                .build_input_stream(
-                    config,
-                    move |data: &[f32], _| {
-                        if error_flag.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let Ok(mut guard) = writer.lock() else {
-                            error_flag.store(true, Ordering::Release);
-                            return;
-                        };
-                        if let Some(ref mut w) = *guard {
-                            for &sample in data {
-                                let sample_i16 = (sample * i16::MAX as f32) as i16;
-                                if w.write_sample(sample_i16).is_err() {
-                                    error_flag.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
-                        }
-                        tap_f32.offer_f32(data);
-                    },
-                    err_callback,
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e)),
-            format => Err(format!("Unsupported sample format: {:?}", format)),
-        }
+    #[test]
+    fn i16_samples_reach_the_file_and_the_tap_untouched() {
+        let data = [0, 1, -1, 12_345, i16::MAX, i16::MIN];
+        let (stored, tapped) = written_by("i16", MicSamples::I16(&data));
+        assert_eq!(stored, data);
+        assert_eq!(tapped, data);
+    }
+
+    #[test]
+    fn f32_samples_reach_the_file_and_the_tap_as_i16() {
+        let (stored, tapped) = written_by("f32", MicSamples::F32(&[0.0, 0.5, -1.0]));
+        assert_eq!(stored, [0, 16_383, -i16::MAX]);
+        assert_eq!(tapped, stored);
+    }
+
+    #[test]
+    fn nothing_is_written_after_an_error() {
+        let tap = PreviewTap::default();
+        tap.enable();
+        let sinks = StreamSinks {
+            writer: Arc::default(),
+            error_flag: Arc::new(AtomicBool::new(true)),
+            tap: tap.clone(),
+        };
+        sinks.write(MicSamples::I16(&[1, 2]));
+        assert!(tap.take().is_empty());
     }
 }

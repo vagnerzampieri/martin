@@ -1,12 +1,12 @@
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream};
+use cpal::Stream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use tauri::Emitter;
 
-use crate::audio::wav_writer::AudioWavWriter;
+use crate::audio::mic_input::{MicInput, MicSamples};
+use crate::audio::wav_writer::{AudioWavWriter, WavWriterHandle};
 use crate::transcribe::whisper::Transcriber;
 use std::path::PathBuf;
 
@@ -65,6 +65,30 @@ pub struct DictationSession {
     audio_path: Option<PathBuf>,
 }
 
+/// What the microphone callback writes to.
+struct DictationSinks {
+    buffer: Arc<Mutex<Vec<f32>>>,
+    last_peak_bits: Arc<AtomicU32>,
+    writer: WavWriterHandle,
+}
+
+impl DictationSinks {
+    fn write(&self, samples: MicSamples<'_>) {
+        let mut peak: f32 = 0.0;
+        if let Ok(mut buf) = self.buffer.lock() {
+            buf.extend(samples.iter_f32().inspect(|s| peak = peak.max(s.abs())));
+        }
+        self.last_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.writer.lock() {
+            if let Some(writer) = guard.as_mut() {
+                for sample in samples.iter_i16() {
+                    let _ = writer.write_sample(sample);
+                }
+            }
+        }
+    }
+}
+
 // SAFETY: DictationSession contains cpal::Stream which is !Send.
 // Access is serialized through a Mutex in AppState, same pattern as SendableCapture in lib.rs.
 unsafe impl Send for DictationSession {}
@@ -104,92 +128,23 @@ impl DictationSession {
     }
 
     pub fn start(&mut self, audio_path: PathBuf) -> Result<(), String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or("No input device available")?;
-
-        let config = device
-            .default_input_config()
-            .map_err(|e| format!("Failed to get input config: {}", e))?;
-
-        self.source_rate = config.sample_rate().0;
-        self.channels = config.channels();
-        let sample_format = config.sample_format();
-        let buffer = self.audio_buffer.clone();
+        let mic = MicInput::open_default()?;
+        self.source_rate = mic.sample_rate();
+        self.channels = mic.channels();
 
         let writer = AudioWavWriter::new(&audio_path, self.source_rate, self.channels)?;
-        let writer_handle = writer.writer_handle();
+        let sinks = DictationSinks {
+            buffer: self.audio_buffer.clone(),
+            last_peak_bits: self.last_peak_bits.clone(),
+            writer: writer.writer_handle(),
+        };
         self.wav_writer = Some(writer);
         self.audio_path = Some(audio_path);
 
-        let peak_for_i16 = self.last_peak_bits.clone();
-        let peak_for_f32 = self.last_peak_bits.clone();
-        let writer_i16 = writer_handle.clone();
-        let writer_f32 = writer_handle.clone();
-        let stream = match sample_format {
-            SampleFormat::I16 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[i16], _| {
-                        let mut peak: f32 = 0.0;
-                        if let Ok(mut buf) = buffer.lock() {
-                            for &s in data {
-                                let f = s as f32 / i16::MAX as f32;
-                                let a = f.abs();
-                                if a > peak {
-                                    peak = a;
-                                }
-                                buf.push(f);
-                            }
-                        }
-                        peak_for_i16.store(peak.to_bits(), Ordering::Relaxed);
-                        if let Ok(mut guard) = writer_i16.lock() {
-                            if let Some(ref mut w) = *guard {
-                                for &s in data {
-                                    let _ = w.write_sample(s);
-                                }
-                            }
-                        }
-                    },
-                    |err| log::error!("Dictation stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            SampleFormat::F32 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[f32], _| {
-                        let mut peak: f32 = 0.0;
-                        if let Ok(mut buf) = buffer.lock() {
-                            for &s in data {
-                                let a = s.abs();
-                                if a > peak {
-                                    peak = a;
-                                }
-                                buf.push(s);
-                            }
-                        }
-                        peak_for_f32.store(peak.to_bits(), Ordering::Relaxed);
-                        if let Ok(mut guard) = writer_f32.lock() {
-                            if let Some(ref mut w) = *guard {
-                                for &s in data {
-                                    #[allow(clippy::cast_possible_truncation)]
-                                    let _ = w.write_sample((s * i16::MAX as f32) as i16);
-                                }
-                            }
-                        }
-                    },
-                    |err| log::error!("Dictation stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            format => return Err(format!("Unsupported sample format: {:?}", format)),
-        };
-
-        stream
-            .play()
-            .map_err(|e| format!("Failed to play stream: {}", e))?;
+        let stream = mic.start(
+            move |samples| sinks.write(samples),
+            |err| log::error!("Dictation stream error: {}", err),
+        )?;
         self.stream = Some(stream);
         self.running.store(true, Ordering::Release);
 
@@ -559,5 +514,28 @@ pub fn run_level_emitter(
                 serde_json::json!({ "state": state_label(current) }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mic_callback_fills_the_buffer_and_reports_the_peak() {
+        let sinks = DictationSinks {
+            buffer: Arc::default(),
+            last_peak_bits: Arc::default(),
+            writer: Arc::default(),
+        };
+        sinks.write(MicSamples::F32(&[0.1, -0.5]));
+        assert_eq!(peak_of(&sinks), 0.5);
+        sinks.write(MicSamples::I16(&[0, i16::MAX]));
+        assert_eq!(peak_of(&sinks), 1.0);
+        assert_eq!(*sinks.buffer.lock().unwrap(), [0.1, -0.5, 0.0, 1.0]);
+    }
+
+    fn peak_of(sinks: &DictationSinks) -> f32 {
+        f32::from_bits(sinks.last_peak_bits.load(Ordering::Relaxed))
     }
 }

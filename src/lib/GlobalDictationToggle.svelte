@@ -7,7 +7,7 @@
     let enabled = $state(false);
     let busy = $state(false);
     let error = $state("");
-    /** @type {"idle" | "recording" | "transcribing" | "error"} */
+    /** @type {"idle" | "recording" | "transcribing" | "waiting" | "error"} */
     let phase = $state("idle");
     let message = $state("");
     /** @type {(() => void)[]} */
@@ -83,6 +83,7 @@
         idle: "globalDictation.stateIdle",
         recording: "globalDictation.stateRecording",
         transcribing: "globalDictation.stateTranscribing",
+        waiting: "globalDictation.stateWaiting",
         error: "globalDictation.stateError",
     };
 </script>
@@ -131,7 +132,8 @@
         color: var(--accent);
     }
 
-    .state-transcribing {
+    .state-transcribing,
+    .state-waiting {
         color: var(--info);
     }
 

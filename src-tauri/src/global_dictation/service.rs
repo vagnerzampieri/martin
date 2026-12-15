@@ -1,7 +1,8 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use super::clipboard::{deliver, Clipboard, Delivery, PasteKey};
+use super::clipboard::{deliver, Clipboard, Delivery, PasteKey, PendingRestore, RESTORE_DELAY_MS};
+use super::error::{CopyReason, DictationError};
 use super::hotkey::HotkeyEvent;
 use super::mic::MicCapture;
 use super::push_to_talk::{should_transcribe, Action, Phase, PushToTalk};
@@ -13,7 +14,7 @@ pub const MAX_HOLD_MS: u64 = 300_000;
 
 /// Source of mono 16 kHz samples, started on press and stopped on release.
 pub trait Recorder {
-    fn start(&mut self) -> Result<(), String>;
+    fn start(&mut self) -> Result<(), DictationError>;
     fn stop(&mut self) -> Vec<f32>;
 }
 
@@ -23,7 +24,7 @@ pub struct MicRecorder {
 }
 
 impl Recorder for MicRecorder {
-    fn start(&mut self) -> Result<(), String> {
+    fn start(&mut self) -> Result<(), DictationError> {
         self.capture = Some(MicCapture::start()?);
         Ok(())
     }
@@ -43,7 +44,15 @@ pub struct DictatedText {
     pub waited: bool,
 }
 
-pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<DictatedText, String> + Send>;
+/// Waiting for an app job to give the model back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelWait {
+    Started,
+    Ended,
+}
+
+pub type Transcribe =
+    Box<dyn Fn(&[f32], &dyn Fn(ModelWait)) -> Result<DictatedText, DictationError> + Send>;
 
 /// Starts loading the model and returns at once.
 pub type WarmModel = Box<dyn Fn() + Send>;
@@ -55,6 +64,8 @@ pub struct ModelHooks {
 }
 
 pub struct Deps {
+    /// UI language of the messages shown to the user.
+    pub language: String,
     pub recorder: Box<dyn Recorder + Send>,
     pub warm_model: WarmModel,
     pub transcribe: Transcribe,
@@ -66,14 +77,27 @@ pub struct Deps {
     pub wait: Box<dyn Fn(u64) + Send>,
 }
 
+/// The clipboard from before a paste, to be given back at `due_at`.
+struct ScheduledRestore {
+    due_at: u64,
+    pending: PendingRestore,
+}
+
 /// Runs until the hotkey channel closes. Transcription happens on this
 /// thread, so events queued meanwhile are drained and dropped before the
-/// text is delivered.
+/// text is delivered. A clipboard restore never blocks it: it waits in
+/// `restore` while the next press is already served.
 pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
     let mut ptt = PushToTalk::new();
     let mut pressed_at = 0;
     let mut start_failed = false;
-    while let Some(event) = next_event(&rx, &deps, recording_since(&ptt, pressed_at)) {
+    let mut restore = None;
+    while let Some(event) = next_event(
+        &rx,
+        &mut deps,
+        recording_since(&ptt, pressed_at),
+        &mut restore,
+    ) {
         if start_failed {
             // Auto-repeat keeps sending Pressed while the key is held; don't retry the mic.
             start_failed = event != HotkeyEvent::Released;
@@ -92,35 +116,63 @@ pub fn run(rx: Receiver<HotkeyEvent>, mut deps: Deps) {
                 }
             }
             Action::StopAndTranscribe => {
-                finish_capture(&mut deps, &rx, pressed_at);
+                finish_capture(&mut deps, &rx, pressed_at, &mut restore);
                 ptt.on_transcription_done();
             }
             Action::Ignore => {}
         }
     }
+    // Before the restore, which can wait: an off switch closes the mic now.
+    deps.recorder.stop();
+    finish_restore(&mut deps, &mut restore);
+}
+
+fn restore_if_due(deps: &mut Deps, restore: &mut Option<ScheduledRestore>) {
+    let now = (deps.now_ms)();
+    if let Some(due) = restore.take_if(|r| now >= r.due_at) {
+        due.pending.restore(&mut *deps.clipboard);
+    }
+}
+
+/// For when the next step can't leave it pending: waits what is left of the
+/// delay, then restores.
+fn finish_restore(deps: &mut Deps, restore: &mut Option<ScheduledRestore>) {
+    let Some(ScheduledRestore { due_at, pending }) = restore.take() else {
+        return;
+    };
+    let left = due_at.saturating_sub((deps.now_ms)());
+    if left > 0 {
+        (deps.wait)(left);
+    }
+    pending.restore(&mut *deps.clipboard);
 }
 
 fn recording_since(ptt: &PushToTalk, pressed_at: u64) -> Option<u64> {
     (ptt.phase() == Phase::Recording).then_some(pressed_at)
 }
 
-/// Wakes up while recording so the hold cap is enforced even when no event
-/// arrives; the deps clock decides, so tests control it.
-const HOLD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Wakes up while recording, so the hold cap is enforced, and while a
+/// restore is pending, even when no event arrives; the deps clock decides,
+/// so tests control it.
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// `None` once the channel closes. While recording, a hold past
 /// `MAX_HOLD_MS` yields a synthetic `Released`.
 fn next_event(
     rx: &Receiver<HotkeyEvent>,
-    deps: &Deps,
+    deps: &mut Deps,
     recording_since: Option<u64>,
+    restore: &mut Option<ScheduledRestore>,
 ) -> Option<HotkeyEvent> {
-    let Some(pressed_at) = recording_since else {
-        return rx.recv().ok();
-    };
     loop {
-        let received = rx.recv_timeout(HOLD_CHECK_INTERVAL);
-        if (deps.now_ms)().saturating_sub(pressed_at) >= MAX_HOLD_MS {
+        restore_if_due(deps, restore);
+        if recording_since.is_none() && restore.is_none() {
+            return rx.recv().ok();
+        }
+        let received = rx.recv_timeout(CHECK_INTERVAL);
+        let held_too_long = recording_since
+            .is_some_and(|pressed_at| (deps.now_ms)().saturating_sub(pressed_at) >= MAX_HOLD_MS);
+        if held_too_long {
             return Some(HotkeyEvent::Released);
         }
         match received {
@@ -131,14 +183,19 @@ fn next_event(
     }
 }
 
-fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) {
+fn finish_capture(
+    deps: &mut Deps,
+    rx: &Receiver<HotkeyEvent>,
+    pressed_at: u64,
+    restore: &mut Option<ScheduledRestore>,
+) {
     let released_at = (deps.now_ms)();
     let held_ms = released_at.saturating_sub(pressed_at);
     let transcribed = stop_and_transcribe(deps, held_ms);
     let transcribe_ms = (deps.now_ms)().saturating_sub(released_at);
     // Drained before delivering: events queued during transcription are
-    // stale, but a press after the text appears (while the clipboard
-    // restore waits) is the next dictation and must not be lost.
+    // stale, but a press after the text appears is the next dictation and
+    // must not be lost.
     while rx.try_recv().is_ok() {}
     match transcribed {
         Some(Ok(dictated)) => {
@@ -147,16 +204,19 @@ fn finish_capture(deps: &mut Deps, rx: &Receiver<HotkeyEvent>, pressed_at: u64) 
                 transcribe_ms,
                 released_at,
             };
-            deliver_text(deps, &dictated, timing)
+            // Or this delivery would take the last dictated text for the
+            // user's own clipboard.
+            finish_restore(deps, restore);
+            *restore = deliver_text(deps, &dictated, timing);
         }
-        Some(Err(message)) => {
+        Some(Err(error)) => {
             log::error!(
                 "global dictation held={}ms transcribe={}ms outcome=failed: {}",
                 held_ms,
                 transcribe_ms,
-                message
+                error
             );
-            emit_state(deps, "error", Some(message))
+            emit_error(deps, &error)
         }
         None => {}
     }
@@ -167,6 +227,10 @@ fn emit_state(deps: &Deps, state: &'static str, message: Option<String>) {
     (deps.emit)(StatePayload { state, message });
 }
 
+fn emit_error(deps: &Deps, error: &DictationError) {
+    emit_state(deps, "error", Some(error.message(&deps.language)));
+}
+
 fn start_capture(deps: &mut Deps) -> bool {
     match deps.recorder.start() {
         Ok(()) => {
@@ -175,8 +239,9 @@ fn start_capture(deps: &mut Deps) -> bool {
             emit_state(deps, "recording", None);
             true
         }
-        Err(message) => {
-            emit_state(deps, "error", Some(message));
+        Err(error) => {
+            log::error!("global dictation: mic start failed: {error}");
+            emit_error(deps, &error);
             emit_state(deps, "idle", None);
             false
         }
@@ -184,17 +249,24 @@ fn start_capture(deps: &mut Deps) -> bool {
 }
 
 /// `None` when the capture is too short or silent to be worth transcribing.
-fn stop_and_transcribe(deps: &mut Deps, held_ms: u64) -> Option<Result<DictatedText, String>> {
+fn stop_and_transcribe(
+    deps: &mut Deps,
+    held_ms: u64,
+) -> Option<Result<DictatedText, DictationError>> {
     let samples = deps.recorder.stop();
     if !should_transcribe(held_ms, &samples) {
         return None;
     }
     emit_state(deps, "transcribing", None);
-    Some((deps.transcribe)(&samples))
+    let on_wait = |wait| {
+        let state = match wait {
+            ModelWait::Started => "waiting",
+            ModelWait::Ended => "transcribing",
+        };
+        emit_state(deps, state, None);
+    };
+    Some((deps.transcribe)(&samples, &on_wait))
 }
-
-const WAITED_REASON: &str =
-    "waited for the transcriber, not pasting into a window that may have changed";
 
 /// When one push-to-talk happened, for its timing line.
 struct CycleTiming {
@@ -203,8 +275,7 @@ struct CycleTiming {
     released_at: u64,
 }
 
-/// `delivered_at` is when the text reached the user, before the clipboard
-/// restore wait that follows a paste.
+/// `delivered_at` is when the text reached the user.
 fn log_cycle(timing: &CycleTiming, delivered_at: u64, chars: usize, outcome: &str) {
     log::info!(
         "global dictation held={}ms transcribe={}ms total={}ms chars={} outcome={}",
@@ -216,40 +287,51 @@ fn log_cycle(timing: &CycleTiming, delivered_at: u64, chars: usize, outcome: &st
     );
 }
 
-fn deliver_text(deps: &mut Deps, dictated: &DictatedText, timing: CycleTiming) {
+/// Returns the restore that a paste leaves pending.
+fn deliver_text(
+    deps: &mut Deps,
+    dictated: &DictatedText,
+    timing: CycleTiming,
+) -> Option<ScheduledRestore> {
     let text = dictated.text.trim();
     if text.is_empty() {
         log_cycle(&timing, (deps.now_ms)(), 0, "empty");
-        return;
+        return None;
     }
     let key = if dictated.waited {
         None
     } else {
         deps.paste_key.as_deref().map(|k| k as &dyn PasteKey)
     };
-    // A paste waits before restoring the clipboard; the text is already in
-    // place when that wait starts, so the cycle ends there.
-    let pasted_at = std::cell::Cell::new(None);
-    let now_ms = &deps.now_ms;
-    let restore_wait = &deps.wait;
-    let wait = |ms: u64| {
-        pasted_at.set(Some(now_ms()));
-        restore_wait(ms)
-    };
-    let delivered = deliver(text, &mut *deps.clipboard, key, &wait);
+    let delivered = deliver(text, &mut *deps.clipboard, key);
     let outcome = match &delivered {
-        Ok(Delivery::Pasted) => "pasted",
+        Ok(Delivery::Pasted(_)) => "pasted",
         Ok(Delivery::CopiedOnly { .. }) => "copied",
         Err(_) => "failed",
     };
-    let delivered_at = pasted_at.get().unwrap_or_else(|| (deps.now_ms)());
+    let delivered_at = (deps.now_ms)();
     log_cycle(&timing, delivered_at, text.chars().count(), outcome);
     match delivered {
-        Ok(Delivery::Pasted) => {}
-        Ok(Delivery::CopiedOnly { .. }) if dictated.waited => (deps.notify)(WAITED_REASON),
-        Ok(Delivery::CopiedOnly { reason }) => (deps.notify)(&reason),
-        Err(message) => emit_state(deps, "error", Some(message)),
+        Ok(Delivery::Pasted(pending)) => {
+            return Some(ScheduledRestore {
+                due_at: delivered_at + RESTORE_DELAY_MS,
+                pending,
+            })
+        }
+        Ok(Delivery::CopiedOnly { .. }) if dictated.waited => {
+            notify_copied(deps, &CopyReason::WindowMayHaveChanged)
+        }
+        Ok(Delivery::CopiedOnly { reason }) => notify_copied(deps, &reason),
+        Err(error) => {
+            log::error!("global dictation: delivery failed: {error}");
+            emit_error(deps, &error)
+        }
     }
+    None
+}
+
+fn notify_copied(deps: &Deps, reason: &CopyReason) {
+    (deps.notify)(&reason.message(&deps.language));
 }
 
 #[cfg(test)]
@@ -270,10 +352,10 @@ mod tests {
     }
 
     impl Recorder for FakeRecorder {
-        fn start(&mut self) -> Result<(), String> {
+        fn start(&mut self) -> Result<(), DictationError> {
             let n = self.starts.fetch_add(1, Ordering::SeqCst);
             if self.fail_first && n == 0 {
-                return Err("no mic".to_string());
+                return Err(DictationError::NoMicrophone);
             }
             self.open.store(true, Ordering::SeqCst);
             Ok(())
@@ -319,7 +401,7 @@ mod tests {
         fail_first_start: bool,
         waited: bool,
         on_transcribe: Box<dyn Fn() + Send>,
-        on_wait: Box<dyn Fn() + Send>,
+        on_wait: Box<dyn Fn(u64) + Send>,
         samples: Vec<f32>,
         transcribe_error: Option<&'static str>,
     }
@@ -332,7 +414,7 @@ mod tests {
                 fail_first_start: false,
                 waited: false,
                 on_transcribe: Box::new(|| {}),
-                on_wait: Box::new(|| {}),
+                on_wait: Box::new(|_| {}),
                 samples: vec![0.5; 16000],
                 transcribe_error: None,
             }
@@ -361,6 +443,7 @@ mod tests {
         let mic_open = Arc::new(AtomicBool::new(false));
         let warmups = Arc::new(Mutex::new(Vec::new()));
         let deps = Deps {
+            language: "pt".to_string(),
             recorder: Box::new(FakeRecorder {
                 starts: starts.clone(),
                 fail_first: fail_first_start,
@@ -377,11 +460,15 @@ mod tests {
             },
             transcribe: {
                 let n = transcribes.clone();
-                Box::new(move |_| {
+                Box::new(move |_, on_wait| {
                     n.fetch_add(1, Ordering::SeqCst);
+                    if waited {
+                        on_wait(ModelWait::Started);
+                        on_wait(ModelWait::Ended);
+                    }
                     on_transcribe();
                     if let Some(message) = transcribe_error {
-                        return Err(message.to_string());
+                        return Err(DictationError::Transcription(message.to_string()));
                     }
                     Ok(DictatedText {
                         text: text.to_string(),
@@ -408,7 +495,7 @@ mod tests {
                 let c = clock.clone();
                 Box::new(move || c.load(Ordering::SeqCst))
             },
-            wait: Box::new(move |_| on_wait()),
+            wait: on_wait,
         };
         let service = Some(std::thread::spawn(move || run(rx, deps)));
         Harness {
@@ -644,6 +731,7 @@ mod tests {
         assert!(lines[0].starts_with("ERROR"), "{lines:?}");
         assert!(lines[0].contains("outcome=failed"), "{lines:?}");
         assert!(lines[0].contains("held=1000ms"), "{lines:?}");
+        assert!(lines[0].contains("The transcription failed."), "{lines:?}");
     }
 
     #[test]
@@ -653,7 +741,7 @@ mod tests {
         let (on_transcribe_slot, on_wait_slot) = (slot.clone(), slot.clone());
         let mut h = harness(Setup {
             on_transcribe: Box::new(move || advance(&on_transcribe_slot, 4321)),
-            on_wait: Box::new(move || advance(&on_wait_slot, 500)),
+            on_wait: Box::new(move |_| advance(&on_wait_slot, 500)),
             ..Default::default()
         });
         *slot.lock().unwrap() = Some(h.clock.clone());
@@ -665,26 +753,115 @@ mod tests {
         assert!(lines[0].contains("outcome=pasted"), "{lines:?}");
     }
 
+    /// A clipboard that held "original" and has just received a paste.
+    fn harness_after_a_paste() -> Harness {
+        let h = harness(Setup::default());
+        *h.clipboard.content.lock().unwrap() = Some("original".to_string());
+        h.press_hold_release(1000);
+        h.wait_for_states(3);
+        assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
+        h
+    }
+
+    fn wait_for_clipboard(h: &Harness, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.clipboard.content().as_deref() != Some(expected) {
+            assert!(std::time::Instant::now() < deadline, "never restored");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
-    fn a_press_while_the_clipboard_is_restored_starts_the_next_dictation() {
-        let late: Arc<Mutex<Option<Sender<HotkeyEvent>>>> = Arc::new(Mutex::new(None));
-        let hook = late.clone();
+    fn a_press_before_the_restore_opens_the_mic_at_once() {
+        let mut h = harness_after_a_paste();
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(4);
+        assert!(h.mic_open.load(Ordering::SeqCst));
+        assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
+        h.clock.fetch_add(RESTORE_DELAY_MS, Ordering::SeqCst);
+        wait_for_clipboard(&h, "original");
+        assert!(h.mic_open.load(Ordering::SeqCst));
+        h.finish();
+    }
+
+    #[test]
+    fn the_clipboard_is_restored_after_the_delay_and_not_before() {
+        let mut h = harness_after_a_paste();
+        h.clock.fetch_add(RESTORE_DELAY_MS - 1, Ordering::SeqCst);
+        // Long enough for the service to wake up and look at the clock.
+        std::thread::sleep(CHECK_INTERVAL * 2);
+        assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
+        h.clock.fetch_add(1, Ordering::SeqCst);
+        wait_for_clipboard(&h, "original");
+        h.finish();
+    }
+
+    #[test]
+    fn two_quick_dictations_give_back_the_original_clipboard() {
+        let mut h = harness_after_a_paste();
+        h.press_hold_release(400);
+        h.wait_for_states(6);
+        assert_eq!(h.transcribes.load(Ordering::SeqCst), 2);
+        h.finish();
+        assert_eq!(h.clipboard.content(), Some("original".to_string()));
+        assert_eq!(
+            h.clipboard.writes(),
+            ["olá mundo", "original", "olá mundo", "original"]
+        );
+    }
+
+    #[test]
+    fn a_text_copied_while_recording_is_kept() {
+        let mut h = harness_after_a_paste();
+        h.send(HotkeyEvent::Pressed);
+        h.wait_for_states(4);
+        *h.clipboard.content.lock().unwrap() = Some("user copy".to_string());
+        h.clock.fetch_add(RESTORE_DELAY_MS, Ordering::SeqCst);
+        h.finish();
+        assert_eq!(h.clipboard.content(), Some("user copy".to_string()));
+    }
+
+    #[test]
+    fn turning_it_off_while_recording_closes_the_mic_before_the_restore_wait() {
+        let mic: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let open_during_wait = Arc::new(Mutex::new(Vec::new()));
+        let (mic_slot, seen) = (mic.clone(), open_during_wait.clone());
         let mut h = harness(Setup {
-            on_wait: Box::new(move || {
-                if let Some(tx) = hook.lock().unwrap().take() {
-                    tx.send(HotkeyEvent::Pressed).unwrap();
-                }
+            on_wait: Box::new(move |_| {
+                let open = mic_slot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .load(Ordering::SeqCst);
+                seen.lock().unwrap().push(open);
             }),
             ..Default::default()
         });
-        *late.lock().unwrap() = h.tx.clone();
+        *mic.lock().unwrap() = Some(h.mic_open.clone());
         h.press_hold_release(1000);
+        h.wait_for_states(3);
+        h.send(HotkeyEvent::Pressed);
         h.wait_for_states(4);
-        h.clock.fetch_add(1000, Ordering::SeqCst);
-        h.send(HotkeyEvent::Released);
         h.finish();
-        assert_eq!(h.starts.load(Ordering::SeqCst), 2);
-        assert_eq!(h.transcribes.load(Ordering::SeqCst), 2);
+        assert_eq!(*open_during_wait.lock().unwrap(), [false]);
+    }
+
+    #[test]
+    fn turning_it_off_waits_for_the_paste_and_restores() {
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let seen = waits.clone();
+        let mut h = harness(Setup {
+            on_wait: Box::new(move |ms| seen.lock().unwrap().push(ms)),
+            ..Default::default()
+        });
+        *h.clipboard.content.lock().unwrap() = Some("original".to_string());
+        h.press_hold_release(1000);
+        h.wait_for_states(3);
+        h.clock.fetch_add(200, Ordering::SeqCst);
+        h.finish();
+        assert_eq!(*waits.lock().unwrap(), [RESTORE_DELAY_MS - 200]);
+        assert_eq!(h.clipboard.content(), Some("original".to_string()));
     }
 
     #[test]
@@ -718,6 +895,16 @@ mod tests {
         });
         h.press_hold_release(1000);
         h.finish();
+        assert_eq!(
+            *h.states.lock().unwrap(),
+            [
+                "recording",
+                "transcribing",
+                "waiting",
+                "transcribing",
+                "idle"
+            ]
+        );
         assert_eq!(h.key_sends.load(Ordering::SeqCst), 0);
         assert_eq!(h.clipboard.content(), Some("olá mundo".to_string()));
         assert_eq!(h.notifies.load(Ordering::SeqCst), 1);
