@@ -6,17 +6,37 @@ Two modes: **Record** meetings with dual audio capture (mic + system), or **Dict
 
 ## Screenshots
 
-| Recorder | Recording in progress |
-|----------|-----------------------|
-| ![Recorder](docs/images/recorder.png) | ![Recording](docs/images/recorder-recording.png) |
+The interface follows the system language, Portuguese or English. The content below is demo data.
 
-| Pending recordings | Finalizing transcription |
-|--------------------|--------------------------|
-| ![Pending](docs/images/recorder-pending.png) | ![Finalizing](docs/images/finalizing.png) |
+### Record and dictate
 
-| History | Summary |
-|---------|---------|
-| ![History](docs/images/history.png) | ![Summary](docs/images/summary.png) |
+| Recorder and pending recordings | Recording with live transcription |
+|---------------------------------|-----------------------------------|
+| ![Recorder and pending recordings](docs/images/recorder-pending.png) | ![Recording with live transcription](docs/images/recorder-recording.png) |
+
+| Dictation | Transcription in progress |
+|-----------|---------------------------|
+| ![Dictation](docs/images/dictation.png) | ![Transcription in progress](docs/images/finalizing.png) |
+
+### Find and use your transcriptions
+
+| History | Search |
+|---------|--------|
+| ![History](docs/images/history.png) | ![Search](docs/images/search.png) |
+
+| Transcription with You/Others | Summary and questions |
+|-------------------------------|-----------------------|
+| ![Transcription with You/Others](docs/images/transcription.png) | ![Summary and questions](docs/images/summary.png) |
+
+| Export | Summary templates |
+|--------|-------------------|
+| ![Export](docs/images/export.png) | ![Summary templates](docs/images/templates.png) |
+
+### Settings
+
+| Glossary | AI backend |
+|----------|------------|
+| ![Glossary](docs/images/glossary.png) | ![AI backend](docs/images/ai-settings.png) |
 
 ## Features
 
