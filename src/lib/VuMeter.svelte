@@ -5,11 +5,10 @@
     // Smooth decay so the bar doesn't flicker.
     const SEGMENTS = 16;
     let displayed = $state(0);
-    let raf: number | null = null;
 
     $effect(() => {
         const target = Math.min(1, Math.max(0, peak));
-        if (raf) cancelAnimationFrame(raf);
+        let raf = 0;
         const animate = () => {
             const diff = target - displayed;
             // Rise quickly, decay slowly.
@@ -19,7 +18,11 @@
                 raf = requestAnimationFrame(animate);
             }
         };
-        animate();
+        // Not called here: the effect would depend on `displayed`, which it
+        // writes, and a level of exactly zero re-ran it until Svelte gave up
+        // and tore the page down.
+        raf = requestAnimationFrame(animate);
+        return () => cancelAnimationFrame(raf);
     });
 
     let activeCount = $derived(Math.round(displayed * SEGMENTS));
