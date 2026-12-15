@@ -54,7 +54,8 @@
             // keeps capturing, but the next mount of <Recorder> would lose the
             // visible "Recording…" UI. The new transcription shows up in
             // History when the user navigates there.
-            if ($recordingState.recording) return;
+            const watchingDictation = currentView === "dictation" && recordLocked;
+            if ($recordingState.recording && !watchingDictation) return;
             const detail = /** @type {CustomEvent} */ (e).detail;
             if (detail) showTranscription(detail);
         };

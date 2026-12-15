@@ -8,7 +8,7 @@ import { appendLiveText } from "./liveText.js";
 // user opens History, so the state and the listeners live here.
 
 /**
- * @typedef {"idle" | "recording" | "finalizing" | "cancelling"} Phase
+ * @typedef {"idle" | "starting" | "recording" | "finalizing" | "cancelling"} Phase
  * @typedef {"listening" | "processing" | "paused"} Activity
  * @type {{ phase: Phase, error: string, stableText: string, provisionalText: string, liveText: string, elapsed: number, percent: number, jobLabel: string, peak: number, activity: Activity }}
  */
@@ -92,19 +92,24 @@ function listenOnce() {
         on("transcription://error", isFinalizing, (p) =>
             state.set({ ...initial, error: p.error }),
         ),
-    ]);
+    ]).catch((e) => {
+        listening = undefined;
+        throw e;
+    });
     return listening;
 }
 
 export async function startDictation() {
+    if (current.phase !== "idle") return;
+    // The backend opens the mic and then loads the model, which takes seconds.
+    state.set({ ...initial, phase: "starting" });
     try {
-        update({ error: "" });
         await listenOnce();
         partialId = await invoke("start_dictation", { language: locale });
         state.set({ ...initial, phase: "recording" });
         startTimer();
     } catch (e) {
-        update({ error: String(e) });
+        state.set({ ...initial, error: String(e) });
     }
 }
 

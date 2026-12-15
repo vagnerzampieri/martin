@@ -42,3 +42,10 @@ it("shows the progress of a dictation that is finalizing", () => {
     expect(body).toContain("Bom dia.");
     expect(body).toContain(t("cancelTranscription"));
 });
+
+it("cannot be started again while it starts", () => {
+    state.value = { ...state.value, phase: "starting" };
+    const { body } = render(Dictation);
+    expect(body).toContain(t("startingDictation"));
+    expect(body).toMatch(/<button[^>]*btn-start[^>]*disabled/);
+});

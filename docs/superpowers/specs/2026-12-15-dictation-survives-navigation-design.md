@@ -19,8 +19,11 @@ keeps Record and Dictation locked until the app restarts.
 - Transcribing a pending recording is disabled during a dictation. The backend
   refuses to stop a dictation while another job runs, which would leave the
   same dictation without a Stop button.
-- `finalizeProgress.js` already opens the finished transcription, so the
-  component no longer does.
+- Start answers only after the model loads. Until then the phase is `starting`:
+  a second start is ignored and transcribing stays disabled.
+- The page's `finalize:complete` handler opens the finished transcription, so
+  the component no longer does. During a recording it opens only a dictation
+  the user is watching finalize.
 
 ## Approaches
 

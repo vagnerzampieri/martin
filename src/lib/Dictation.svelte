@@ -45,6 +45,8 @@
             jobLabel={$dictation.jobLabel}
             onCancel={cancelDictation}
         />
+    {:else if $dictation.phase === "starting"}
+        <button class="btn-start" disabled>{t("startingDictation")}</button>
     {:else}
         <button
             class="btn-start"
