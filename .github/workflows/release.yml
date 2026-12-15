@@ -127,7 +127,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb dbus-x11 python3-tk ./installers/deb/*.deb
+          sudo apt-get install -y xvfb dbus-x11 locales ./installers/deb/*.deb
+          # martin transcribes in the system's language, and the clip is in English.
+          sudo locale-gen en_US.UTF-8
+          export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
           xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
             python scripts/smoke-test.py "$(command -v martin)" smoke-input/ggml-small.bin smoke-input/jfk.wav screenshots
       - if: runner.os == 'Windows'
