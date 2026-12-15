@@ -45,8 +45,18 @@ pub struct DictatedText {
 
 pub type Transcribe = Box<dyn Fn(&[f32]) -> Result<DictatedText, String> + Send>;
 
+/// Starts loading the model and returns at once.
+pub type WarmModel = Box<dyn Fn() + Send>;
+
+/// What the service needs from the shared Whisper model.
+pub struct ModelHooks {
+    pub warm: WarmModel,
+    pub transcribe: Transcribe,
+}
+
 pub struct Deps {
     pub recorder: Box<dyn Recorder + Send>,
+    pub warm_model: WarmModel,
     pub transcribe: Transcribe,
     pub clipboard: Box<dyn Clipboard + Send>,
     pub paste_key: Option<Box<dyn PasteKey + Send>>,
@@ -160,6 +170,8 @@ fn emit_state(deps: &Deps, state: &'static str, message: Option<String>) {
 fn start_capture(deps: &mut Deps) -> bool {
     match deps.recorder.start() {
         Ok(()) => {
+            // After the mic, so the load never delays the start of the speech.
+            (deps.warm_model)();
             emit_state(deps, "recording", None);
             true
         }
@@ -297,6 +309,8 @@ mod tests {
         clock: Arc<AtomicU64>,
         clipboard: FakeClipboard,
         mic_open: Arc<AtomicBool>,
+        /// Whether the mic was already open, once per warm-up.
+        warmups: Arc<Mutex<Vec<bool>>>,
     }
 
     struct Setup {
@@ -345,6 +359,7 @@ mod tests {
         let clipboard = FakeClipboard::default();
         let key_sends = Arc::new(AtomicUsize::new(0));
         let mic_open = Arc::new(AtomicBool::new(false));
+        let warmups = Arc::new(Mutex::new(Vec::new()));
         let deps = Deps {
             recorder: Box::new(FakeRecorder {
                 starts: starts.clone(),
@@ -352,6 +367,14 @@ mod tests {
                 samples,
                 open: mic_open.clone(),
             }),
+            warm_model: {
+                let warmups = warmups.clone();
+                let mic_open = mic_open.clone();
+                Box::new(move || {
+                    let open = mic_open.load(Ordering::SeqCst);
+                    warmups.lock().unwrap().push(open);
+                })
+            },
             transcribe: {
                 let n = transcribes.clone();
                 Box::new(move |_| {
@@ -399,6 +422,7 @@ mod tests {
             clock,
             clipboard,
             mic_open,
+            warmups,
         }
     }
 
@@ -452,6 +476,25 @@ mod tests {
             *h.states.lock().unwrap(),
             ["recording", "transcribing", "idle"]
         );
+    }
+
+    #[test]
+    fn a_press_warms_the_model_once_with_the_mic_already_open() {
+        let mut h = harness(Setup::default());
+        h.press_hold_release(1000);
+        h.finish();
+        assert_eq!(*h.warmups.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn a_failed_mic_start_does_not_warm_the_model() {
+        let mut h = harness(Setup {
+            fail_first_start: true,
+            ..Setup::default()
+        });
+        h.send(HotkeyEvent::Pressed);
+        h.finish();
+        assert!(h.warmups.lock().unwrap().is_empty());
     }
 
     /// Runs one press/hold/release (or a hold past the cap) and returns

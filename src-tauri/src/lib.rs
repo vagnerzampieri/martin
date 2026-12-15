@@ -20,10 +20,8 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 
 use global_dictation::controller::{self, GlobalDictationState, GlobalDictationStatus, Trigger};
-use global_dictation::service::DictatedText;
-use global_dictation::shared_transcriber::{
-    self, AppClaim, GlobalAttempt, GlobalClaim, HolderMarks,
-};
+use global_dictation::service::{DictatedText, ModelHooks};
+use global_dictation::shared_transcriber::{self, AppClaim, GlobalClaim, HolderMarks};
 
 use audio::capture::{finalize_recording, AudioCapture};
 use db::store::{ChatMessage, PendingRecording, PromptTemplate, SearchHit, Store, Transcription};
@@ -1181,6 +1179,9 @@ const TRANSCRIBER_POLL: std::time::Duration = std::time::Duration::from_millis(2
 /// App paths give up after 10 minutes at 200 ms; global dictation waits.
 const TRANSCRIBER_MAX_POLLS: u32 = 10 * 60 * 5;
 
+/// Short, because a release often waits only for the end of a model load.
+const GLOBAL_TRANSCRIBER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Global dictation must never start a silent download from a hotkey.
 fn load_downloaded_model(data_dir: &std::path::Path) -> Result<Transcriber, String> {
     if !model::model_exists(data_dir) {
@@ -1204,7 +1205,7 @@ fn take_for_global(state: &AppState) -> Result<GlobalTake, String> {
     let taken = shared_transcriber::claim_for_global(
         &state.transcriber,
         &state.transcriber_holders,
-        || std::thread::sleep(TRANSCRIBER_POLL),
+        || std::thread::sleep(GLOBAL_TRANSCRIBER_POLL),
     )?;
     let transcriber = match taken.cached {
         Some(transcriber) => transcriber,
@@ -1280,32 +1281,58 @@ fn transcribe_for_global(
     })
 }
 
-/// Warms the model so the first push-to-talk is fast.
-fn preload_transcriber(app: &tauri::AppHandle) {
+/// Loads the model while the user is still speaking. A failure is only
+/// logged: the release loads again and reports it.
+fn warm_transcriber(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        if !model::model_exists(&state.data_dir) {
-            return;
-        }
-        // A claim already held (a press or another preload) means no second load.
-        let Ok(GlobalAttempt::Claimed(claim, cached)) = shared_transcriber::try_claim_for_global(
+        let claim = match shared_transcriber::claim_for_warmup(
             &state.transcriber,
             &state.transcriber_holders,
-        ) else {
-            return;
+        ) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return,
+            Err(e) => return log::warn!("global dictation: warm-up failed: {e}"),
         };
-        let loaded = match cached {
-            Some(transcriber) => Some(transcriber),
-            None => load_downloaded_model(&state.data_dir)
-                .inspect_err(|e| log::warn!("global dictation: preload failed: {e}"))
-                .ok(),
-        };
-        if let Some(transcriber) = loaded {
-            put_back_transcriber(&state, transcriber);
+        match load_downloaded_model(&state.data_dir) {
+            Ok(transcriber) => put_back_transcriber(&state, transcriber),
+            Err(e) => log::warn!("global dictation: warm-up failed: {e}"),
         }
         drop(claim);
     });
+}
+
+/// The model takes hundreds of MB, so it leaves memory after this long
+/// without use.
+const MODEL_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const MODEL_IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn drop_model_if_idle(state: &AppState) {
+    let idle = shared_transcriber::take_if_idle(
+        &state.transcriber,
+        &state.transcriber_holders,
+        MODEL_IDLE_LIMIT,
+        std::time::Instant::now(),
+    );
+    match idle {
+        Ok(Some(transcriber)) => {
+            drop(transcriber);
+            log::info!("whisper model dropped after {MODEL_IDLE_LIMIT:?} without use");
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("whisper model idle check failed: {e}"),
+    }
+}
+
+fn spawn_model_idle_watcher(app: tauri::AppHandle) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("model-idle".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(MODEL_IDLE_CHECK);
+            drop_model_if_idle(&app.state::<AppState>());
+        })
+        .map(|_| ())
 }
 
 async fn enable_global_dictation(
@@ -1313,16 +1340,18 @@ async fn enable_global_dictation(
     language: String,
     trigger: Trigger,
 ) -> Result<GlobalDictationStatus, String> {
-    let transcribe = {
-        let app = app.clone();
-        let language = language.clone();
-        Box::new(move |samples: &[f32]| transcribe_for_global(&app, samples, &language))
+    let model = ModelHooks {
+        warm: {
+            let app = app.clone();
+            Box::new(move || warm_transcriber(&app))
+        },
+        transcribe: {
+            let app = app.clone();
+            let language = language.clone();
+            Box::new(move |samples: &[f32]| transcribe_for_global(&app, samples, &language))
+        },
     };
-    let status = controller::enable(&app, &language, transcribe, trigger).await?;
-    if status.enabled {
-        preload_transcriber(&app);
-    }
-    Ok(status)
+    controller::enable(&app, &language, model, trigger).await
 }
 
 /// Retries because at login the portal or the session bus may not be up yet.
@@ -1424,6 +1453,8 @@ pub fn run() {
                 global_dictation: GlobalDictationState::default(),
                 transcriber_holders: std::sync::Arc::default(),
             });
+
+            spawn_model_idle_watcher(app.handle().clone())?;
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { restore_global_dictation(handle).await });

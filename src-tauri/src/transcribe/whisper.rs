@@ -12,11 +12,16 @@ pub struct Transcriber {
 impl Transcriber {
     pub fn new(model_path: &Path) -> Result<Self, String> {
         check_cpu_support()?;
+        let started = std::time::Instant::now();
         let ctx = WhisperContext::new_with_params(
             model_path.to_str().ok_or("Invalid model path")?,
             WhisperContextParameters::default(),
         )
         .map_err(|e| format!("Failed to load Whisper model: {}", e))?;
+        log::info!(
+            "whisper model loaded in {}ms",
+            started.elapsed().as_millis()
+        );
 
         Ok(Self { ctx })
     }
