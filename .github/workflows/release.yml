@@ -133,6 +133,8 @@ jobs:
 
       - if: runner.os == 'Linux'
         run: |
+          # Nothing here comes from Microsoft's package server, and it fails at times.
+          grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm
           sudo apt-get update
           sudo apt-get install -y xvfb dbus-x11 locales ./installers/deb/*.deb
           # martin transcribes in the system's language, and the clip is in English.
