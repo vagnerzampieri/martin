@@ -1,6 +1,7 @@
 //! System audio on Linux: `pw-record` recording the default PipeWire sink.
 
 use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -11,16 +12,14 @@ impl SystemAudio {
     /// Starts capturing into `path`. `None` when PipeWire, `wpctl`,
     /// `pw-record` or a default sink is missing; the recording continues
     /// mic-only.
+    ///
+    /// Call it from a thread that lives as long as martin: the capture stops
+    /// when that thread ends. `start_recording` is a synchronous command, and
+    /// Tauri runs those on the main thread.
     pub fn start(path: &Path, sample_rate: u32, channels: u16) -> Option<SystemAudio> {
         let serial = default_sink_serial()?;
-        Command::new("pw-record")
-            .args(pw_record_args(&serial, path, sample_rate, channels))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
-            .map(SystemAudio)
+        let args = pw_record_args(&serial, path, sample_rate, channels);
+        recorder("pw-record", args).spawn().ok().map(SystemAudio)
     }
 
     /// Sends SIGTERM and returns at once. `Child::kill` would send SIGKILL,
@@ -44,6 +43,48 @@ impl SystemAudio {
             }
             _ => {}
         }
+    }
+}
+
+/// A silent background process that never outlives the calling thread.
+fn recorder(program: &str, args: Vec<OsString>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    stop_with_this_thread(&mut command);
+    command
+}
+
+/// Makes the kernel send SIGTERM to the process when the calling thread ends.
+/// It covers every way martin can go away, a crash and SIGKILL included, which
+/// no code of ours could.
+fn stop_with_this_thread(command: &mut Command) {
+    let martin = std::process::id();
+    let request = move || {
+        // SAFETY: both are plain system calls, with no memory involved.
+        let (result, parent) = unsafe {
+            (
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong),
+                libc::getppid(),
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Gone before the request was made: the signal would never come.
+        if parent as u32 != martin {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs between fork and exec, where only
+    // async-signal-safe calls are allowed. It makes two system calls and
+    // allocates nothing.
+    unsafe {
+        command.pre_exec(request);
     }
 }
 
@@ -83,9 +124,36 @@ fn pw_record_args(serial: &str, path: &Path, sample_rate: u32, channels: u16) ->
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const WPCTL_SINK: &str = "id 61, type PipeWire:Interface:Node\n    alsa.card = \"1\"\n    alsa.card_name = \"sof-hda-dsp\"\n  * object.serial = \"61\"\n    node.name = \"alsa_output.pci\"\n";
+
+    /// Waits up to 5 s for the process to end, and never leaves it running.
+    fn signal_that_ended(mut child: Child) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.signal();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        None
+    }
+
+    /// The kernel watches the thread that started the process, so a thread
+    /// that ends stands in for martin closing or crashing.
+    #[test]
+    fn the_recorder_is_told_to_stop_when_its_starter_is_gone() {
+        let child = std::thread::spawn(|| recorder("sleep", vec!["60".into()]).spawn().unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(signal_that_ended(child), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn parse_sink_serial_reads_object_serial() {
