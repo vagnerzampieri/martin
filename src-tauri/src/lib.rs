@@ -10,6 +10,8 @@ mod logging;
 mod model;
 mod postprocess;
 #[cfg(test)]
+mod test_db;
+#[cfg(test)]
 mod test_log;
 mod timing;
 mod transcribe;

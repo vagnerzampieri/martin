@@ -113,8 +113,8 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn store() -> (Store, tempfile::NamedTempFile) {
-        let file = tempfile::NamedTempFile::new().unwrap();
+    fn store() -> (Store, crate::test_db::TempDb) {
+        let file = crate::test_db::TempDb::new();
         (Store::new(file.path()).unwrap(), file)
     }
 
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_database_from_before_the_columns_opens_twice_and_keeps_its_rows() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = crate::test_db::TempDb::new();
         Connection::open(file.path())
             .unwrap()
             .execute_batch(

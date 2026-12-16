@@ -142,6 +142,7 @@ cargo tauri dev          # Full app dev mode with hot reload
 # Build
 npm run build            # Frontend production build
 cargo tauri build        # Full application build
+./scripts/build-release.sh   # Linux release packages (CI builds all systems on a v* tag)
 
 # Quality
 npm run check            # Svelte/TypeScript type checking

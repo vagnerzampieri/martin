@@ -267,6 +267,12 @@ cargo clippy             # Lint Rust code
 
 Build release packages with `./scripts/build-release.sh`, not `cargo tauri build`: it compiles whisper.cpp for a fixed x86-64 level (AVX2) so the package runs on other machines, and fails if the build is tied to your CPU. On a CPU without AVX2, martin shows a warning at startup instead of downloading the model.
 
+### Checks and releases
+
+Every pull request runs the checks above on Linux, and the Rust tests also on Windows and macOS (`.github/workflows/ci.yml`).
+
+To release, set the new version in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock` (any `cargo build` updates it), write `docs/release-notes-v<version>.md`, and push a `v<version>` tag. `.github/workflows/release.yml` builds the installers for Linux, Windows and macOS (Apple Silicon), opens them on a clean machine to transcribe a short clip (all but the `.rpm`), and leaves them in a draft release for you to publish. To try the installers without releasing, run the **Installers** workflow by hand; they stay available in the run for one day.
+
 ## Architecture
 
 ```

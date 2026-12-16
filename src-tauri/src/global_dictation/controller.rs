@@ -559,8 +559,8 @@ fn write_setting(store: &Arc<Mutex<Store>>, key: &str, value: &str) -> Result<()
 mod tests {
     use super::*;
 
-    fn temp_store() -> (Arc<Mutex<Store>>, tempfile::NamedTempFile) {
-        let file = tempfile::NamedTempFile::new().unwrap();
+    fn temp_store() -> (Arc<Mutex<Store>>, crate::test_db::TempDb) {
+        let file = crate::test_db::TempDb::new();
         let store = Store::new(file.path()).unwrap();
         (Arc::new(Mutex::new(store)), file)
     }

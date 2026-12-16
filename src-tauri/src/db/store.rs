@@ -725,10 +725,10 @@ fn replace_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use crate::test_db::TempDb;
 
-    fn create_temp_store() -> (Store, NamedTempFile) {
-        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+    fn create_temp_store() -> (Store, TempDb) {
+        let temp_file = TempDb::new();
         let store = Store::new(temp_file.path()).expect("Failed to create store");
         (store, temp_file)
     }
@@ -1011,7 +1011,7 @@ mod tests {
 
     #[test]
     fn new_runs_migration_idempotently() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
 
         let _ = Store::new(&path).expect("first open");
@@ -1112,7 +1112,7 @@ mod tests {
 
     #[test]
     fn migration_backfills_existing_rows_with_complete_status() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
 
         {
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[test]
     fn migration_adds_audio_path_column_with_null_default() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
 
         {
@@ -1301,7 +1301,7 @@ mod tests {
 
     #[test]
     fn settings_survive_reopen() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
 
         let store = Store::new(&path).expect("first open");
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[test]
     fn speaker_activity_migration_is_idempotent() {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDb::new();
         let id = {
             let store = Store::new(temp_file.path()).unwrap();
             store
@@ -1531,7 +1531,7 @@ mod tests {
 
     #[test]
     fn upgrade_from_previous_schema_keeps_rows() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
         {
             let conn = rusqlite::Connection::open(&path).expect("open raw");
@@ -1712,7 +1712,7 @@ mod tests {
 
     #[test]
     fn upgrade_indexes_existing_rows_once() {
-        let temp_file = NamedTempFile::new().expect("temp file");
+        let temp_file = TempDb::new();
         let path = temp_file.path().to_path_buf();
         {
             let conn = rusqlite::Connection::open(&path).expect("open raw");

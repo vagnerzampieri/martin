@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn saved_completion_releases_the_pending_recording() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Reunião", "pt").unwrap();
         let (job, wav, pending_id) = pending_file_job(&store, id);
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn pending_file_completion_stores_labelled_segments() {
         use crate::audio::activity::FrameLevels;
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Reunião", "pt").unwrap();
         let activity = SpeakerActivity::new(vec![
@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn pending_file_without_activity_stores_no_labels() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Reunião", "pt").unwrap();
         let (job, _wav, _) = pending_file_job(&store, id);
@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_recording_transcribed_partway_stays_for_a_retry() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Reunião", "pt").unwrap();
         let (job, wav, pending_id) = pending_file_job(&store, id);
@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn a_good_retry_replaces_the_attempt_that_stopped_early() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let (mut job, wav, pending_id) = pending_file_job(&store, 0);
         job.id = store.insert_attempt("1", "pt", pending_id).unwrap();
@@ -906,7 +906,7 @@ mod tests {
 
     #[test]
     fn failed_save_keeps_the_recording_for_a_retry() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let missing_id = 999;
         let (job, wav, pending_id) = pending_file_job(&store, missing_id);
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn dictation_completion_stores_no_segments() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Ditado", "pt").unwrap();
         let job = TranscriptionJob::new(id, JobKind::Dictation { nothing_lost: true });
@@ -994,7 +994,7 @@ mod tests {
 
     #[test]
     fn failed_save_still_keeps_the_final_text() {
-        let db = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::test_db::TempDb::new();
         let store = Store::new(db.path()).unwrap();
         let id = store.insert_partial("Reunião", "pt").unwrap();
         rusqlite::Connection::open(db.path())

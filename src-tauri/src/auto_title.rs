@@ -82,7 +82,7 @@ pub fn spawn_auto_title(app: AppHandle, id: i64) {
 mod tests {
     use super::*;
     use crate::llm::title::title_prompt;
-    use tempfile::NamedTempFile;
+    use crate::test_db::TempDb;
 
     const DATE_TITLE: &str = "Reunião 10/12";
     const TEXT: &str = "Alice disse que o orçamento fecha em março.";
@@ -90,11 +90,11 @@ mod tests {
     struct Fixture {
         store: Mutex<Store>,
         id: i64,
-        _file: NamedTempFile,
+        _file: TempDb,
     }
 
     fn fixture_with(text: &str, enabled: bool, chosen: bool) -> Fixture {
-        let file = NamedTempFile::new().unwrap();
+        let file = TempDb::new();
         let store = Store::new(file.path()).unwrap();
         let id = store.insert_partial(DATE_TITLE, "pt").unwrap();
         store.update_text(id, text, 12.0).unwrap();
